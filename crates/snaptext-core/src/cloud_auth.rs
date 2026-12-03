@@ -1,5 +1,5 @@
 #[cfg(test)]
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -251,22 +251,21 @@ fn write_secret_file(path: &Path, content: &[u8]) -> Result<()> {
 }
 
 #[cfg(test)]
+/// Isolate each current-thread test runtime's device registration from concurrent tests.
 pub fn set_test_identity_path(path: PathBuf) {
-    let storage = TEST_IDENTITY_PATH.get_or_init(|| Mutex::new(None));
-    *storage.lock().expect("test identity path lock") = Some(path);
+    TEST_IDENTITY_PATH.with_borrow_mut(|slot| *slot = Some(path));
 }
 
 #[cfg(test)]
+/// Resolves the current test's temporary identity directory.
 fn test_identity_path() -> Option<PathBuf> {
-    TEST_IDENTITY_PATH
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .expect("test identity path lock")
-        .clone()
+    TEST_IDENTITY_PATH.with_borrow(Clone::clone)
 }
 
 #[cfg(test)]
-static TEST_IDENTITY_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+thread_local! {
+    static TEST_IDENTITY_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
 
 #[cfg(test)]
 mod tests {

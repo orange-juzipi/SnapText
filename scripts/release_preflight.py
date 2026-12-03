@@ -821,11 +821,16 @@ def main() -> int:
 
     snaptext_cloud_client = read_text(ROOT / "ui/src/lib/snaptext-cloud.ts")
     settings_page = read_text(ROOT / "ui/src/routes/settings.tsx")
-    client_snaptext_source = settings_page + snaptext_cloud_client
+    provider_controls = read_text(ROOT / "ui/src/components/provider-settings.tsx")
+    provider_config = read_text(ROOT / "ui/src/lib/translation-provider.ts")
+    # 设置页挂载服务对话框，具体选项来自与主窗口共用的服务列表。
+    check("<ProviderDialog" in settings_page, "settings page is missing the provider dialog")
+    client_snaptext_source = provider_controls + provider_config + snaptext_cloud_client
     for expected in (
         "clientSnapTextCloudEndpoint",
         'SNAPTEXT_CLOUD_ENDPOINT = "https://snaptext.uuidcx.com"',
-        'const PROVIDER_IDS: ProviderId[] = ["snaptext_cloud", "deepl", "google"]',
+        '["snaptext_cloud", "deepl", "google", "google_web", "index_translate"]',
+        "PROVIDER_IDS.map(",
         'next.translator.provider = provider',
         'next.translator.snaptext_cloud.enabled = provider === "snaptext_cloud"',
     ):
@@ -845,10 +850,9 @@ def main() -> int:
         "本地调试",
         "内置地址",
     ):
-        check(unexpected not in settings_page, f"settings page should not expose SnapText endpoint UI: {unexpected}")
-        check(unexpected not in snaptext_cloud_client, f"frontend SnapText source should not expose local routing: {unexpected}")
+        check(unexpected not in settings_page + client_snaptext_source, f"frontend SnapText source should not expose local routing: {unexpected}")
     check(
-        "SnapText Cloud endpoint" not in settings_page,
+        "SnapText Cloud endpoint" not in settings_page + provider_controls,
         "settings page should not expose editable SnapText Cloud endpoint input",
     )
     frontend_api = read_text(ROOT / "ui/src/lib/api.ts")

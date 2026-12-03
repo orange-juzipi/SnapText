@@ -9,9 +9,6 @@ members = [
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/orange-juzipi/SnapText"
-homepage = "https://github.com/orange-juzipi/SnapText"
-description = "A cross-platform desktop OCR and translation utility."
-authors = ["SnapText contributors"]
 rust-version = "1.98"
 
 [workspace.dependencies]
