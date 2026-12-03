@@ -27,7 +27,6 @@ COMMON_CHECKS = (
     "package_build",
     "bundle_verification",
     "app_launch",
-    "model_validation",
     "translator_provider_validation",
     "screenshot_translation",
     "selection_translation",
@@ -40,16 +39,19 @@ COMMON_CHECKS = (
 )
 PLATFORM_CHECKS = {
     "macos": (
+        "model_validation",
         "screen_recording_permission",
         "accessibility_permission",
         "dmg_install",
     ),
     "windows": (
+        "cloud_ocr",
         "ui_automation_selection",
         "privilege_boundary",
         "installer_install",
     ),
     "linux": (
+        "cloud_ocr",
         "x11_session",
         "wayland_session",
         "selection_tools",
@@ -65,6 +67,7 @@ EVIDENCE_KEYWORDS = {
     "package_build": ("package_desktop.py", "cargo-tauri", "build"),
     "bundle_verification": ("verify_desktop_bundles.py", "bundle", "installer"),
     "app_launch": ("launch", "app", "window"),
+    "cloud_ocr": ("/v1/ocr", "SnapText Cloud"),
     "model_validation": ("verify_ocr_models.py", "Validate models", "SHA256SUMS"),
     "translator_provider_validation": (
         "verify_translator_providers.py",

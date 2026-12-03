@@ -2,16 +2,6 @@ name: Package Desktop
 
 on:
   workflow_dispatch:
-    inputs:
-      model_tier:
-        description: OCR model tier for Windows packages.
-        required: true
-        default: tiny
-        type: choice
-        options:
-          - tiny
-          - small
-          - medium
   push:
     tags:
       - "v*"
@@ -21,70 +11,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  MODEL_TIER: ${{ inputs.model_tier || 'tiny' }}
 
 jobs:
-  prepare-ocr-models:
-    name: Prepare OCR models
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Cache OCR models
-        id: ocr-model-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            models/det.onnx
-            models/cls.onnx
-            models/rec.onnx
-            models/rec_dict.txt
-            models/SHA256SUMS
-            models/manifest.json
-          key: snaptext-ocr-linux-${{ env.MODEL_TIER }}-${{ hashFiles('scripts/install_paddleocr_onnx_models.py') }}
-
-      - name: Install OCR conversion dependencies
-        if: steps.ocr-model-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          # Generate ONNX assets once on Linux; Windows runners can fail loading
-          # Paddle2ONNX native DLLs, but they can package the generated files.
-          python -m pip install --upgrade pip
-          python -m pip install paddlepaddle paddleocr paddlex
-          paddlex --install paddle2onnx
-
-      - name: Install OCR models
-        if: steps.ocr-model-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: python scripts/install_paddleocr_onnx_models.py --tier "$MODEL_TIER" --force --skip-smoke-test
-
-      - name: Verify OCR models
-        shell: bash
-        run: python scripts/verify_ocr_models.py models --require-sha256 --skip-smoke-test
-
-      - name: Upload OCR models
-        uses: actions/upload-artifact@v4
-        with:
-          name: snaptext-ocr-models
-          path: |
-            models/det.onnx
-            models/cls.onnx
-            models/rec.onnx
-            models/rec_dict.txt
-            models/SHA256SUMS
-            models/manifest.json
-          if-no-files-found: error
-          retention-days: 1
-
   package:
     name: Package ${{ matrix.platform }}
-    needs: prepare-ocr-models
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -218,21 +148,7 @@ jobs:
             sleep $((attempt * 15))
           done
 
-      - name: Download OCR models
-        if: runner.os != 'macOS'
-        uses: actions/download-artifact@v4
-        with:
-          name: snaptext-ocr-models
-          path: models
-
-      - name: Verify OCR model cache
-        if: runner.os != 'macOS'
-        shell: bash
-        run: python scripts/verify_ocr_models.py models --require-sha256 --skip-smoke-test
-
       - name: Package desktop app
-        env:
-          SNAPTEXT_SKIP_OCR_SMOKE_TEST: "1"
         shell: bash
         run: ${{ matrix.package_command }}
 

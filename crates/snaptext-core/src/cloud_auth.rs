@@ -47,6 +47,11 @@ impl CloudDeviceIdentity {
     }
 
     pub fn load_or_create_at(config: &SnapTextCloudConfig, path: PathBuf) -> Result<Self> {
+        // 首次同时识别、翻译或朗读时，确保所有调用读到同一把设备密钥。
+        static IDENTITY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = IDENTITY_LOCK
+            .lock()
+            .map_err(|_| Error::Config("无法读取设备身份".into()))?;
         if path.exists() {
             return Self::load(path);
         }
@@ -62,6 +67,30 @@ impl CloudDeviceIdentity {
 
     pub fn public_key_base64(&self) -> String {
         general_purpose::STANDARD.encode(self.signing_key.verifying_key().to_bytes())
+    }
+
+    /// 对实际传输的原始字节签名，供 JSON 和 multipart 请求共用。
+    pub(crate) fn signed_request(
+        &self,
+        client: &reqwest::Client,
+        method: reqwest::Method,
+        endpoint: &Url,
+        body: &[u8],
+    ) -> Result<reqwest::RequestBuilder> {
+        let signed = self.sign_json_request(method.as_str(), endpoint, body)?;
+        Ok(client
+            .request(method, endpoint.clone())
+            .header("x-snaptext-device", self.device_id())
+            .header("x-snaptext-timestamp", signed.timestamp_ms)
+            .header("x-snaptext-nonce", signed.nonce)
+            .header("x-snaptext-body-sha256", signed.body_sha256)
+            .header("x-snaptext-signature", signed.signature)
+            .header("x-snaptext-version", env!("CARGO_PKG_VERSION"))
+            .header("x-snaptext-platform", std::env::consts::OS)
+            .header(
+                "x-snaptext-system-version",
+                crate::translate::system_version(),
+            ))
     }
 
     pub fn sign_json_request(

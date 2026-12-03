@@ -9,6 +9,17 @@ declare global {
   }
 }
 
+export type DesktopPlatform = "macos" | "windows" | "linux";
+
+/** 识别桌面 WebView 所在平台，用于快捷键和 OCR 操作提示。 */
+export function desktopPlatform(): DesktopPlatform {
+  if (typeof navigator === "undefined") return "linux";
+  const platform = `${navigator.platform} ${navigator.userAgent}`.toLowerCase();
+  if (platform.includes("mac")) return "macos";
+  if (platform.includes("win")) return "windows";
+  return "linux";
+}
+
 export function currentWindowKind(): WindowKind {
   return window.__SNAPTEXT_WINDOW ?? "main";
 }

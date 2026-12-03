@@ -49,7 +49,7 @@ import {
   useTranslateTextMutation,
   useUpdateConfigMutation,
 } from "@/lib/queries";
-import { copyText, tauriListen } from "@/lib/tauri";
+import { copyText, desktopPlatform, tauriListen } from "@/lib/tauri";
 import type {
   ImagePreprocessOptions,
   Region,
@@ -123,6 +123,7 @@ const AUTO_TRANSLATE_DEBOUNCE_MS = 500;
 
 /** Coordinates text, image, and speech interactions for the main translation workspace. */
 export function WorkspacePage() {
+  const usesCloudOcr = desktopPlatform() !== "macos";
   const configQuery = useConfigQuery();
   const labels = labelsForLanguage(configQuery.data?.ui.language);
   const workspace = useWorkspaceState();
@@ -529,7 +530,8 @@ export function WorkspacePage() {
     const file = Array.from(event.clipboardData.files).find((candidate) => candidate.type.startsWith("image/"));
     if (!file) return;
     event.preventDefault();
-    void loadImageFile(file, true);
+    // 云端识别先展示图片，由用户点击标明上传作用的按钮后发送。
+    void loadImageFile(file, !usesCloudOcr);
   }
 
   /** Starts a bounded crop gesture on the imported image preview. */
@@ -587,7 +589,7 @@ export function WorkspacePage() {
     workspace.setStatus(labels.imageCropCleared);
   }
 
-  /** Runs local OCR on the selected image or sends it through the full image pipeline. */
+  /** Runs OCR on the selected image or sends it through the full image pipeline. */
   async function handleImageProcess(
     translateAfterOcr: boolean,
     inputOverride?: ImageInput,
@@ -1048,7 +1050,7 @@ export function WorkspacePage() {
                     onClick={() => void handleImageProcess(true)}
                   >
                     <Languages size={14} />
-                    {labels.imageOcrAndTranslate}
+                    {usesCloudOcr ? labels.cloudImageTranslate : labels.imageOcrAndTranslate}
                   </Button>
                   <Button
                     aria-expanded={imageSettingsOpen}

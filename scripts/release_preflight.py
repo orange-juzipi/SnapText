@@ -176,7 +176,7 @@ def main() -> int:
     build_tauri_frontend_text = read_text(build_tauri_frontend_script)
     for expected in (
         "scripts/verify_ocr_models.py",
-        "--require-sha256",
+        "--allow-macos-vision-fallback",
         "scripts/build_frontend.py",
     ):
         check(
@@ -207,7 +207,7 @@ def main() -> int:
     package_desktop_text = read_text(package_desktop_script)
     for expected in (
         "scripts/verify_ocr_models.py",
-        "--require-sha256",
+        "--allow-macos-vision-fallback",
         "scripts/build_frontend.py",
         "cargo-tauri",
         "--bundles",
@@ -303,10 +303,6 @@ def main() -> int:
             expected in test_desktop_bundles_text,
             f"scripts/test_desktop_bundles.py is missing bundle verifier coverage for {expected}",
         )
-    check(
-        "--platform all` 只验证汇总安装包产物" in read_text(ROOT / "README.md"),
-        "README must state that --platform all verifies aggregated installers only",
-    )
     generate_release_manifest_script = ROOT / "scripts/generate_release_manifest.py"
     check(
         generate_release_manifest_script.is_file(),
@@ -656,9 +652,10 @@ def main() -> int:
 
     models_dir = ROOT / "models"
     expected_model_files = ["det.onnx", "cls.onnx", "rec.onnx", "rec_dict.txt"]
+    macos_bundle = check_json(ROOT / "crates/snaptext-tauri/tauri.macos.conf.json")["bundle"]
     check(
-        bundle.get("resources") == {"../../models": "models"},
-        "Tauri bundle.resources does not declare the expected OCR model mapping",
+        not bundle.get("resources") and macos_bundle.get("resources") == {"../../models": "models"},
+        "Only the macOS bundle should include optional local OCR models",
     )
 
     missing_models = [
@@ -708,10 +705,6 @@ def main() -> int:
     readme = read_text(ROOT / "README.md")
     makefile = read_text(ROOT / "Makefile")
     check(
-        "python3 scripts/build_frontend.py" in readme,
-        "README.md is missing the frontend build command",
-    )
-    check(
         all(command in readme for command in ("make init", "make dev", "make package")),
         "README.md is missing the init, development, or packaging make command",
     )
@@ -733,67 +726,9 @@ def main() -> int:
         ),
         "Makefile is missing an initialization, development, or platform packaging command",
     )
-    check(
-        "python3 scripts/install_ocr_models.py" in readme,
-        "README.md is missing the OCR model install command",
-    )
-    check(
-        "make package" in readme,
-        "README.md is missing the desktop packaging command",
-    )
-    check(
-        "python3 scripts/verify_translator_providers.py" in readme,
-        "README.md is missing the translator provider verification command",
-    )
-    check(
-        "python3 scripts/verify_desktop_bundles.py" in readme,
-        "README.md is missing the desktop bundle verification command",
-    )
-    check(
-        "python3 scripts/generate_release_manifest.py" in readme,
-        "README.md is missing the release manifest command",
-    )
-    check(
-        "--require-artifact-kinds all" in readme,
-        "README.md is missing the release manifest artifact-kind requirement",
-    )
-    check(
-        "python3 scripts/generate_release_manifest.py --manifest dist/release-manifest.json --checksums dist/SHA256SUMS --require-platforms all --require-artifact-kinds all"
-        in readme,
-        "README.md is missing the complete release manifest verification command",
-    )
-    check(
-        "python3 scripts/verify_desktop_qa.py" in readme,
-        "README.md is missing the desktop QA verification command",
-    )
-    check(
-        "python3 scripts/verify_release_signing.py" in readme,
-        "README.md is missing the release signing verification command",
-    )
-    check(
-        'python3 scripts/release_gate.py --release-commit "$(git rev-parse HEAD)"' in readme,
-        "README.md is missing the final release gate command with --release-commit",
-    )
-    check(
-        "`--release-commit` 必须等于当前 checkout 的 `git rev-parse HEAD`" in readme,
-        "README.md is missing the release commit HEAD identity rule",
-    )
-    check(
-        "`--allow-dirty-worktree` 只用于本地进度汇总" in readme,
-        "README.md is missing the dirty worktree summary-only rule",
-    )
-    check(
-        "配置加载、保存和 Tauri 更新命令会规范化用户输入边界" in readme,
-        "README.md is missing config normalization behavior",
-    )
-    check(
-        "超过 25 MiB 的原始图片 payload" in readme and "超过 2400 万像素" in readme,
-        "README.md is missing large image guard behavior",
-    )
-    check(
-        "单次最多 8 条、单条最多 12,000 字符、总计最多 24,000 字符" in readme,
-        "README.md is missing translation request size limits",
-    )
+    # Keep the public quick start short and keep its detailed guides reachable.
+    for guide in ("CONTRIBUTING.md", "models/README.md", "LICENSE-MIT"):
+        check(guide in readme and (ROOT / guide).is_file(), f"Quick start is missing {guide}")
 
     tauri_lib = read_text(ROOT / "crates/snaptext-tauri/src/lib.rs")
     core_config = read_text(ROOT / "crates/snaptext-core/src/config.rs")
@@ -926,87 +861,20 @@ def main() -> int:
             f"snaptext-tauri cargo run fallback is missing React dev server support: {expected}",
         )
 
-    # README is the single public release guide; generated evidence stays local.
-    release_guide = read_text(ROOT / "README.md")
-    check(
-        "GitHub Actions 已配置 macOS、Windows、Linux 三平台基础检查矩阵"
-        in release_guide,
-        "README is missing CI coverage note",
-    )
-    check(
-        "python3 scripts/verify_translator_providers.py" in release_guide,
-        "README is missing translator provider verification command",
-    )
-    check(
-        "python3 scripts/package_desktop.py" in release_guide,
-        "README is missing desktop packaging command",
-    )
-    check(
-        "python3 scripts/verify_desktop_bundles.py" in release_guide,
-        "README is missing desktop bundle verification command",
-    )
-    check(
-        "混入其他版本或未知命名的 `SnapText` 安装包" in release_guide,
-        "README is missing stale bundle artifact rejection note",
-    )
-    check(
-        "python3 scripts/generate_release_manifest.py" in release_guide,
-        "README is missing release manifest command",
-    )
-    check(
-        "--require-artifact-kinds all" in release_guide,
-        "README is missing the release manifest artifact-kind requirement",
-    )
-    check(
-        "python3 scripts/generate_release_manifest.py --manifest dist/release-manifest.json --checksums dist/SHA256SUMS --require-platforms all --require-artifact-kinds all"
-        in release_guide,
-        "README is missing the complete release manifest verification command",
-    )
-    check(
-        "python3 scripts/verify_desktop_qa.py" in release_guide,
-        "README is missing desktop QA verification command",
-    )
-    check(
-        "python3 scripts/verify_release_signing.py" in release_guide,
-        "README is missing release signing verification command",
-    )
-    check(
-        "codesign" in release_guide
-        and "notarytool" in release_guide
-        and "spctl" in release_guide
-        and "signtool" in release_guide
-        and "SHA256SUMS" in release_guide
-        and "AppImage" in release_guide,
-        "README is missing signing evidence keyword requirements",
-    )
-    check(
-        'python3 scripts/release_gate.py --release-commit "$(git rev-parse HEAD)"' in release_guide,
-        "README is missing final release gate command with --release-commit",
-    )
-    check(
-        "`--release-commit` 必须等于当前 checkout 的 `git rev-parse HEAD`" in release_guide,
-        "README is missing the release commit HEAD identity rule",
-    )
-    check(
-        "`--allow-dirty-worktree` 只用于本地进度汇总" in release_guide,
-        "README is missing the dirty worktree summary-only rule",
-    )
-    check(
-        "python3 scripts/install_ocr_models.py" in release_guide,
-        "README is missing OCR model install command",
-    )
-    check(
-        "React/Vite" in release_guide and "ui/dist" in release_guide and "ui/pkg" not in release_guide,
-        "README must describe the React/Vite ui/dist frontend build, not the old ui/pkg build",
-    )
-    check(
-        "WASM 前端" not in release_guide and "wasm-bindgen" not in release_guide,
-        "README still contains stale WASM frontend build guidance",
-    )
-    check(
-        "python3 scripts/verify_ocr_models.py --require-sha256 models" in release_guide,
-        "README is missing the required model checksum verification command",
-    )
+    # Release instructions live with contributor docs, separate from the user quick start.
+    release_guide = read_text(ROOT / "CONTRIBUTING.md")
+    for command in (
+        "python3 scripts/build_frontend.py",
+        "python3 scripts/release_preflight.py",
+        "python3 scripts/verify_translator_providers.py",
+        "python3 scripts/package_desktop.py",
+        "python3 scripts/verify_desktop_bundles.py --platform all",
+        "python3 scripts/generate_release_manifest.py --manifest dist/release-manifest.json --checksums dist/SHA256SUMS --require-platforms all --require-artifact-kinds all",
+        "python3 scripts/verify_desktop_qa.py",
+        "python3 scripts/verify_release_signing.py",
+        'python3 scripts/release_gate.py --release-commit "$(git rev-parse HEAD)"',
+    ):
+        check(command in release_guide, f"Contributor release guide is missing {command}")
 
     ci_workflow = read_text(ROOT / ".github/workflows/ci.yml")
     package_workflow = read_text(ROOT / ".github/workflows/package.yml")

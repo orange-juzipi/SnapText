@@ -222,7 +222,7 @@ export type PinnedResultPayload = {
   dictionary_entries?: DictionaryEntry[];
 };
 
-/** Options applied to a user-provided image before local OCR. */
+/** Options applied to a user-provided image before OCR. */
 export type ImagePreprocessOptions = {
   /** Multiplicative resize applied after rotation. */
   scale: number;

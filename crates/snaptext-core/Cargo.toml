@@ -7,7 +7,13 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+# 独立核心库保留本地识别 API，云端桌面构建不链接 ONNX Runtime。
+[features]
+default = ["local-ocr"]
+local-ocr = ["dep:ndarray", "dep:ort"]
+
 [dependencies]
+bytes = "1"
 async-stream.workspace = true
 futures-util.workspace = true
 async-trait.workspace = true
@@ -17,8 +23,8 @@ ed25519-dalek.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 image.workspace = true
-ndarray.workspace = true
-ort.workspace = true
+ndarray = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

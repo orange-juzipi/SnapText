@@ -1,3 +1,4 @@
+import { desktopPlatform, type DesktopPlatform } from "@/lib/tauri";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -62,7 +63,7 @@ export function SettingsPage() {
   const programmaticScrollRef = useRef<SettingsTab | null>(null);
   const programmaticScrollTimerRef = useRef<number | null>(null);
   const speechEnabled = draft?.speech.enabled ?? false;
-  const showMacOsDiagnostics = detectShortcutPlatform() === "macos";
+  const showMacOsDiagnostics = desktopPlatform() === "macos";
   const labels = labelsForLanguage(
     draft?.ui.language ?? configQuery.data?.ui.language,
   );
@@ -903,7 +904,7 @@ function HotkeyInput({
   value: string;
   onChange: (value: string) => void;
 }) {
-  const shortcutPlatform = useMemo(detectShortcutPlatform, []);
+  const shortcutPlatform = useMemo(desktopPlatform, []);
 
   return (
     <Input
@@ -921,19 +922,9 @@ function HotkeyInput({
   );
 }
 
-type ShortcutPlatform = "macos" | "windows" | "linux";
-
-function detectShortcutPlatform(): ShortcutPlatform {
-  if (typeof navigator === "undefined") return "linux";
-  const platform = `${navigator.platform} ${navigator.userAgent}`.toLowerCase();
-  if (platform.includes("mac")) return "macos";
-  if (platform.includes("win")) return "windows";
-  return "linux";
-}
-
 function shortcutFromKeyboardEvent(
   event: React.KeyboardEvent<HTMLInputElement>,
-  platform: ShortcutPlatform,
+  platform: DesktopPlatform,
 ) {
   const key = normalizeShortcutKey(event.key, event.code);
   const modifiers = shortcutModifiersFromKeyboardEvent(event, platform);
@@ -946,7 +937,7 @@ function shortcutFromKeyboardEvent(
 
 function shortcutModifiersFromKeyboardEvent(
   event: React.KeyboardEvent<HTMLInputElement>,
-  platform: ShortcutPlatform,
+  platform: DesktopPlatform,
 ) {
   const modifiers = [];
   if (event.metaKey) modifiers.push(platform === "macos" ? "Cmd" : "Super");
@@ -1008,7 +999,7 @@ function isShortcutModifierKey(key: string) {
 }
 
 // 配置仍保存后端可解析的快捷键名，输入框只按当前系统翻译显示名称。
-function formatShortcutForPlatform(value: string, platform: ShortcutPlatform) {
+function formatShortcutForPlatform(value: string, platform: DesktopPlatform) {
   return value
     .split("+")
     .map((token) => formatShortcutTokenForPlatform(token, platform))
@@ -1017,7 +1008,7 @@ function formatShortcutForPlatform(value: string, platform: ShortcutPlatform) {
 
 function formatShortcutTokenForPlatform(
   token: string,
-  platform: ShortcutPlatform,
+  platform: DesktopPlatform,
 ) {
   const trimmed = token.trim();
   const normalized = shortcutTokenLookupKey(trimmed);
@@ -1031,7 +1022,7 @@ function formatShortcutTokenForPlatform(
 
 function formatShortcutModifierForPlatform(
   token: string,
-  platform: ShortcutPlatform,
+  platform: DesktopPlatform,
 ) {
   switch (token) {
     case "alt":
@@ -1060,7 +1051,7 @@ function formatShortcutModifierForPlatform(
 
 function formatShortcutKeyForPlatform(
   token: string,
-  platform: ShortcutPlatform,
+  platform: DesktopPlatform,
 ) {
   switch (token) {
     case "arrowdown":

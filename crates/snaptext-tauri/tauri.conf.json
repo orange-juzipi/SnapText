@@ -39,9 +39,6 @@
       "icons/icon.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ],
-    "resources": {
-      "../../models": "models"
-    }
+    ]
   }
 }

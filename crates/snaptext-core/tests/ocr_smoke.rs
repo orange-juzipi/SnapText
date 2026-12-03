@@ -1,3 +1,5 @@
+#![cfg(feature = "local-ocr")]
+
 use std::path::{Path, PathBuf};
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};

@@ -659,7 +659,7 @@ fn snaptext_cloud_translate_endpoint(config: &SnapTextCloudConfig) -> Result<Url
     cloud_translate_endpoint(config)
 }
 
-/// 与云端语音共用设备注册，避免创建重复设备身份。
+/// 与云端 OCR 和语音共用设备注册，避免创建重复设备身份。
 pub(crate) async fn ensure_snaptext_cloud_registered(
     config: &SnapTextCloudConfig,
     client: &Client,
@@ -699,18 +699,9 @@ async fn send_signed_snaptext_cloud_translate(
 ) -> Result<std::result::Result<SnapTextCloudTranslateResponse, SnapTextCloudErrorBody>> {
     // 签名包含 nonce，重试必须为每次发送重新生成签名，避免服务端拒绝重放。
     for attempt in 0..2 {
-        let signed = identity.sign_json_request("POST", endpoint, &body)?;
-        let response = client
-            .post(endpoint.clone())
+        let response = identity
+            .signed_request(client, reqwest::Method::POST, endpoint, &body)?
             .header("content-type", "application/json")
-            .header("X-SnapText-Device", identity.device_id())
-            .header("X-SnapText-Timestamp", signed.timestamp_ms)
-            .header("X-SnapText-Nonce", signed.nonce)
-            .header("X-SnapText-Body-SHA256", signed.body_sha256)
-            .header("X-SnapText-Signature", signed.signature)
-            .header("X-SnapText-Version", env!("CARGO_PKG_VERSION"))
-            .header("X-SnapText-Platform", std::env::consts::OS)
-            .header("X-SnapText-System-Version", system_version())
             .body(body.clone())
             .send()
             .await;
@@ -1172,6 +1163,8 @@ mod tests {
         headers: HashMap<String, String>,
         /// Request payload, empty for Google Web GET requests.
         body: String,
+        /// 原始二进制请求体，用于校验 multipart 签名及实际上传图像。
+        raw_body: Vec<u8>,
     }
 
     struct MockServer {
@@ -1310,6 +1303,7 @@ mod tests {
             path,
             headers,
             body,
+            raw_body: bytes[header_end..header_end + content_length].to_vec(),
         })
     }
 
@@ -1629,6 +1623,87 @@ mod tests {
 
         assert_eq!(payload["source_lang"], "auto");
         assert_eq!(payload["target_lang"], "zh_cn");
+    }
+
+    /// 使用回环服务校验已签名的 PNG 上传、失效设备恢复和配额错误。
+    #[tokio::test]
+    async fn cloud_ocr_sends_signed_region_without_translation_or_local_models() {
+        use crate::ocr::{BBox, cloud::CloudOcrEngine};
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().expect("test identity directory");
+        crate::cloud_auth::set_test_identity_path(dir.path().join("cloud-device.yaml"));
+        let server = MockServer::spawn_responses(vec![
+            (201, "{}"),
+            (401, r#"{"error":{"code":"device_not_registered"}}"#),
+            (201, "{}"),
+            (
+                200,
+                r#"{"pages":[{"text":"识别结果","lines":[{"text":"识别结果","confidence":0.9,"bbox":[[-2.5,1.2],[15.2,9.0]]}]}]}"#,
+            ),
+            (429, r#"{"error":{"code":"ocr_quota_exceeded"}}"#),
+        ]);
+        let config = SnapTextCloudConfig {
+            endpoint: server.endpoint("/prefix/"),
+            enabled: false,
+            ..Default::default()
+        };
+        let engine = CloudOcrEngine::new(config).expect("cloud OCR");
+        let image = image::DynamicImage::new_rgb8(12, 6);
+        let result = engine.recognize(image.clone()).await.expect("OCR result");
+        assert_eq!(result.source_text, "识别结果");
+        assert_eq!(
+            result.text_lines[0].bbox,
+            BBox {
+                x: 0,
+                y: 1,
+                width: 12,
+                height: 5
+            }
+        );
+        assert_eq!(result.text_lines[0].confidence, 0.9);
+        assert!(
+            matches!(engine.recognize(image).await, Err(Error::Ocr(message)) if message.contains("额度"))
+        );
+
+        let captured = server.requests.iter().collect::<Vec<_>>();
+        server.handle.join().expect("mock server finished");
+        assert_eq!(
+            captured
+                .iter()
+                .map(|req| req.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/prefix/v1/auth/devices",
+                "/prefix/v1/ocr",
+                "/prefix/v1/auth/devices",
+                "/prefix/v1/ocr",
+                "/prefix/v1/ocr"
+            ]
+        );
+        let upload = &captured[1];
+        assert_eq!(upload.raw_body, captured[3].raw_body);
+        assert_ne!(
+            upload.headers["x-snaptext-nonce"],
+            captured[3].headers["x-snaptext-nonce"]
+        );
+        assert_eq!(
+            upload.headers["x-snaptext-body-sha256"],
+            hex::encode(Sha256::digest(&upload.raw_body))
+        );
+        let boundary = upload.headers["content-type"]
+            .strip_prefix("multipart/form-data; boundary=")
+            .expect("boundary");
+        let prefix = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"region.png\"\r\nContent-Type: image/png\r\n\r\n"
+        );
+        let png = upload
+            .raw_body
+            .strip_prefix(prefix.as_bytes())
+            .expect("file part")
+            .strip_suffix(format!("\r\n--{boundary}--\r\n").as_bytes())
+            .expect("closing boundary");
+        let image = image::load_from_memory(png).expect("valid PNG");
+        assert_eq!((image.width(), image.height()), (12, 6));
     }
 
     #[tokio::test]

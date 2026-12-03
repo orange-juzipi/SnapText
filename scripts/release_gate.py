@@ -114,6 +114,11 @@ def release_gates(args: argparse.Namespace) -> list[Gate]:
             description="macOS notarization, Windows signing, and Linux checksum/signing evidence.",
         ),
     ]
+    # Cloud OCR packages do not ship Paddle assets.
+    if args.bundle_platform in ("windows", "linux") or (
+        args.bundle_platform == "current" and sys.platform != "darwin"
+    ):
+        gates = [gate for gate in gates if gate.name != "real_ocr_models"]
     if args.skip_static:
         return [gate for gate in gates if gate.name != "static_preflight"]
     return gates

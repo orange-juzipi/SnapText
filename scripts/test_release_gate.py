@@ -141,7 +141,7 @@ def main() -> int:
     )
     assert_success(customized)
     custom_output = customized.stdout
-    assert_contains(custom_output, "python3 scripts/verify_ocr_models.py --require-sha256 tmp-models")
+    assert_not_contains(custom_output, "real_ocr_models")
     assert_contains(custom_output, "python3 scripts/verify_desktop_bundles.py --platform linux")
     assert_contains(
         custom_output,

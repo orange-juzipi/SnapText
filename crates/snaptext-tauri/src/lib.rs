@@ -5,7 +5,7 @@ use snaptext_core::{
     Error, Result,
     config::{AppConfig, Lang},
     history::{HistoryRecord, HistorySource, HistoryStore, NewHistoryRecord},
-    ocr::{OcrEngine, TextLine},
+    ocr::TextLine,
     pipeline::{TranslationResult, first_translated_text},
     selection::{SelectionEvent, looks_like_garbled_selection, normalize_selection_text},
     translate::{DictionaryEntry, TranslateRequest, TranslatorRegistry, resolve_auto_target_lang},
@@ -49,7 +49,6 @@ use hotkeys::{
     configured_hotkey_routes, configured_hotkeys, handle_global_hotkey, hotkey_action_for_event_id,
     refresh_global_hotkeys,
 };
-use model::resolve_model_dir;
 pub use payload::ScreenshotPayload;
 use payload::{
     ImagePreprocessOptions, base64_image_to_dynamic_image, crop_image, png_payload_to_image,
@@ -64,6 +63,7 @@ use screenshots::screenshot_full_inner_at;
 use screenshots::screenshot_region_inner;
 #[cfg(target_os = "macos")]
 use screenshots::{capture_macos_interactive_screenshot, payload_to_full_region};
+pub use snaptext_core::ocr::OcrTextResult;
 use state::{AppState, OverlaySession};
 #[cfg(not(test))]
 use tray::setup_tray;
@@ -1450,6 +1450,7 @@ fn image_translate_request(
     }
 }
 
+/// 校验最终选区后交给平台识别引擎，网络请求期间释放状态读锁。
 async fn ocr_dynamic_image_inner(state: &AppState, image: DynamicImage) -> Result<OcrTextResult> {
     validate_decoded_image_dimensions(&image)?;
     let ocr = state
@@ -1457,18 +1458,25 @@ async fn ocr_dynamic_image_inner(state: &AppState, image: DynamicImage) -> Resul
         .read()
         .map_err(|err| Error::Ocr(err.to_string()))?
         .clone();
-    let text_lines = ocr.run(image).await?;
-    let source_text = snaptext_core::ocr::aggregate_text(&text_lines);
-    if source_text.trim().is_empty() {
-        return Err(Error::Ocr(
-            "OCR did not detect any translatable text".to_owned(),
-        ));
+    #[cfg(not(target_os = "macos"))]
+    {
+        ocr.recognize(image).await
     }
+    #[cfg(target_os = "macos")]
+    {
+        let text_lines = ocr.run(image).await?;
+        let source_text = snaptext_core::ocr::aggregate_text(&text_lines);
+        if source_text.trim().is_empty() {
+            return Err(Error::Ocr(
+                "OCR did not detect any translatable text".to_owned(),
+            ));
+        }
 
-    Ok(OcrTextResult {
-        source_text,
-        text_lines,
-    })
+        Ok(OcrTextResult {
+            source_text,
+            text_lines,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1488,12 +1496,6 @@ fn take_fake_translated_text(state: &AppState) -> Option<String> {
         .take()
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
-pub struct OcrTextResult {
-    pub source_text: String,
-    pub text_lines: Vec<snaptext_core::ocr::TextLine>,
-}
-
 fn get_config_inner(state: &AppState) -> Result<AppConfig> {
     state
         .config
@@ -1507,7 +1509,7 @@ fn update_config_inner(state: &AppState, config: AppConfig) -> Result<AppConfig>
     let config = config.normalized_for_save();
     config.validate()?;
     let next_translator = translator_registry_for_config(&config)?;
-    let next_ocr = OcrEngine::new(resolve_model_dir(&config, state.resource_dir.as_deref()))?;
+    let next_ocr = model::desktop_ocr(&config, state.resource_dir.as_deref())?;
 
     let mut current = state
         .config

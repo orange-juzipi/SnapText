@@ -55,6 +55,7 @@ impl From<reqwest::Error> for Error {
     }
 }
 
+#[cfg(feature = "local-ocr")]
 impl From<ort::Error> for Error {
     fn from(value: ort::Error) -> Self {
         Self::Ocr(value.to_string())

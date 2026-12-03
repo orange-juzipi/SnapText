@@ -1,6 +1,6 @@
 # SnapText OCR 模型目录
 
-SnapText 的桌面 OCR 流程要求 `models/` 目录包含 PP-OCRv6 multilingual 的四个文件：
+SnapText 的可选本地 PaddleOCR 引擎要求 `models/` 目录包含 PP-OCRv6 multilingual 的四个文件：
 
 - `det.onnx`
 - `cls.onnx`

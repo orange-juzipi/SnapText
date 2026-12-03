@@ -50,15 +50,12 @@ def assert_not_contains(output: str, unexpected: str) -> None:
 def main() -> int:
     """Verify packaging modes, tag metadata, and local CLI lookup on both OS families."""
     verify_local_cli_resolution()
-    desktop_model_check = "python3 scripts/verify_ocr_models.py models --require-sha256"
-    if sys.platform == "darwin":
-        desktop_model_check = (
-            "python3 scripts/verify_ocr_models.py models --allow-macos-vision-fallback"
-        )
-
     desktop_skip = run_script("package_desktop.py", "--skip-installers", "--no-sign")
     assert_success(desktop_skip)
-    assert_contains(desktop_skip.stdout, desktop_model_check)
+    if sys.platform == "darwin":
+        assert_contains(desktop_skip.stdout, "--allow-macos-vision-fallback")
+    else:
+        assert_not_contains(desktop_skip.stdout, "verify_ocr_models")
     assert_contains(desktop_skip.stdout, "python3 scripts/build_frontend.py")
     assert_contains(desktop_skip.stdout, "cargo-tauri build --no-bundle")
     assert_contains(desktop_skip.stdout, "verify_desktop_bundles.py --platform current --skip-installers")
@@ -77,11 +74,10 @@ def main() -> int:
             "verify_desktop_bundles.py --platform current --skip-installers --skip-updater",
         )
 
-    skip_smoke_env = {"SNAPTEXT_SKIP_OCR_SMOKE_TEST": "1"}
-    desktop_skip_smoke = run_script("package_desktop.py", "--bundles", "deb", env=skip_smoke_env)
-    assert_success(desktop_skip_smoke)
-    if sys.platform != "darwin":
-        assert_contains(desktop_skip_smoke.stdout, "--skip-smoke-test")
+    # Exercise both cloud platform plans even when testing on a Mac.
+    for platform in ("windows", "linux"):
+        commands = package_desktop.packaging_commands(package_desktop.parse_args([]), "cargo-tauri", platform)
+        assert_not_contains(str(commands), "verify_ocr_models")
 
     macos_skip = run_script("package_macos.py", "--skip-dmg")
     assert_success(macos_skip)

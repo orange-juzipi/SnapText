@@ -1,3 +1,6 @@
+#[cfg(feature = "local-ocr")]
+use crate::ocr::OcrEngine;
+#[cfg(feature = "local-ocr")]
 use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 
@@ -5,7 +8,7 @@ use crate::{
     Error, Result,
     config::Lang,
     history::{HistorySource, NewHistoryRecord},
-    ocr::{OcrEngine, TextLine, aggregate_text},
+    ocr::{TextLine, aggregate_text},
     translate::{
         DictionaryEntry, TranslateRequest, TranslateResponse, Translator, resolve_auto_target_lang,
     },
@@ -33,6 +36,7 @@ impl TranslationResult {
     }
 }
 
+#[cfg(feature = "local-ocr")]
 pub async fn translate_image(
     ocr: &OcrEngine,
     translator: &dyn Translator,
@@ -42,6 +46,7 @@ pub async fn translate_image(
     translate_image_with_source(ocr, translator, image, target, HistorySource::Image).await
 }
 
+#[cfg(feature = "local-ocr")]
 pub async fn translate_image_with_source(
     ocr: &OcrEngine,
     translator: &dyn Translator,

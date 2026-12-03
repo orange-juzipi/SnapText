@@ -17,6 +17,7 @@ CHECK_EVIDENCE = {
     "package_build": "package_desktop.py completed cargo-tauri build for this platform",
     "bundle_verification": "verify_desktop_bundles.py confirmed bundle installer artifact",
     "app_launch": "launch app from installer and main window opened",
+    "cloud_ocr": "SnapText Cloud /v1/ocr recognized the selected region on a clean install",
     "model_validation": "verify_ocr_models.py passed and Validate models found SHA256SUMS",
     "translator_provider_validation": (
         "verify_translator_providers.py passed OpenAI-compatible DeepL Google local HTTP"

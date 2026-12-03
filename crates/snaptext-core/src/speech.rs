@@ -4,7 +4,7 @@ use crate::{
     cloud_auth::{CloudDeviceIdentity, join_cloud_url},
     config::SnapTextCloudConfig,
     speech_sse::SseDecoder,
-    translate::{ensure_snaptext_cloud_registered, system_version},
+    translate::ensure_snaptext_cloud_registered,
 };
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -220,20 +220,11 @@ async fn send_signed(
     .map_err(|_| Error::Speech("云设备注册超时".into()))??;
     let endpoint = join_cloud_url(&config.endpoint, path)?;
     for attempt in 0..2 {
-        let signed = identity.sign_json_request(method.as_str(), &endpoint, &body)?;
         let response = tokio::time::timeout(
             Duration::from_secs(125),
-            client
-                .request(method.clone(), endpoint.clone())
+            identity
+                .signed_request(client, method.clone(), &endpoint, &body)?
                 .header("content-type", "application/json")
-                .header("x-snaptext-device", identity.device_id())
-                .header("x-snaptext-timestamp", signed.timestamp_ms)
-                .header("x-snaptext-nonce", signed.nonce)
-                .header("x-snaptext-body-sha256", signed.body_sha256)
-                .header("x-snaptext-signature", signed.signature)
-                .header("x-snaptext-version", env!("CARGO_PKG_VERSION"))
-                .header("x-snaptext-platform", std::env::consts::OS)
-                .header("x-snaptext-system-version", system_version())
                 .body(body.clone())
                 .send(),
         )

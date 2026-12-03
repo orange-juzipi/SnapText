@@ -14,14 +14,18 @@ use std::{
 #[cfg(not(test))]
 use snaptext_core::hotkey::HotkeyAction;
 use snaptext_core::{
-    Result, config::AppConfig, history::HistoryStore, ocr::OcrEngine, screenshot::Screencap,
+    Result, config::AppConfig, history::HistoryStore, screenshot::Screencap,
     selection::SelectionWatcher, translate::TranslatorRegistry,
 };
 
 use crate::events::PinnedResultPayload;
 #[cfg(target_os = "macos")]
 use crate::voice_input::VoiceInputSession;
-use crate::{ScreenshotPayload, model::resolve_model_dir, translator_registry_for_config};
+use crate::{
+    ScreenshotPayload,
+    model::{DesktopOcr, desktop_ocr},
+    translator_registry_for_config,
+};
 
 pub struct AppState {
     /// 跨窗口朗读所有权和网络取消控制。
@@ -30,7 +34,8 @@ pub struct AppState {
     pub(crate) resource_dir: Option<PathBuf>,
     pub(crate) config: RwLock<AppConfig>,
     pub(crate) history: Mutex<HistoryStore>,
-    pub(crate) ocr: RwLock<OcrEngine>,
+    /// 当前平台使用的 OCR 客户端，在配置更新时整体替换。
+    pub(crate) ocr: RwLock<DesktopOcr>,
     pub(crate) screencap: Screencap,
     pub(crate) selection: SelectionWatcher,
     pub(crate) pending_overlay: Mutex<Option<OverlaySession>>,
@@ -97,7 +102,7 @@ impl AppState {
     ) -> Result<Self> {
         let config = config.normalized_for_save();
         config.validate()?;
-        let ocr = OcrEngine::new(resolve_model_dir(&config, resource_dir.as_deref()))?;
+        let ocr = desktop_ocr(&config, resource_dir.as_deref())?;
         let translator = translator_registry_for_config(&config)?;
         Ok(Self {
             speech_playback: crate::speech::SpeechPlayback::default(),

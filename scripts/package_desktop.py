@@ -44,11 +44,6 @@ def tauri_config_override(version: str | None, no_sign: bool) -> str | None:
     return json.dumps(config, separators=(",", ":"))
 
 
-def env_flag(name: str) -> bool:
-    """Treat common CI-style truthy values as enabled feature flags."""
-    return os.environ.get(name, "").lower() in {"1", "true", "yes"}
-
-
 def run(cmd: list[str], cwd: Path = ROOT) -> None:
     print(f"$ {' '.join(cmd)}", flush=True)
     result = subprocess.run(cmd, cwd=cwd)
@@ -100,23 +95,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def packaging_commands(args: argparse.Namespace, tauri: str, current_platform: str) -> list[list[str]]:
-    model_check = ["python3", "scripts/verify_ocr_models.py", "models", "--require-sha256"]
+    """Check optional macOS assets and build the current platform's desktop package."""
+    commands = []
     if current_platform == "macos":
-        model_check = [
-            "python3",
-            "scripts/verify_ocr_models.py",
-            "models",
-            "--allow-macos-vision-fallback",
-        ]
-    elif env_flag("SNAPTEXT_SKIP_OCR_SMOKE_TEST"):
-        # CI packaging uses generated tiny OCR assets for bundling checks. The
-        # smoke test is a model-quality gate and can be run separately.
-        model_check.append("--skip-smoke-test")
-
-    commands = [
-        model_check,
-        ["python3", "scripts/build_frontend.py"],
-    ]
+        commands.append(["python3", "scripts/verify_ocr_models.py", "models", "--allow-macos-vision-fallback"])
+    commands.append(["python3", "scripts/build_frontend.py"])
     release_version = release_version_override("")
     if args.skip_installers:
         commands.append([tauri, "build", "--no-bundle"])
