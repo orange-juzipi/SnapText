@@ -7,7 +7,6 @@ import type { Labels } from "@/lib/labels";
 import {
   AUTO_SOURCE_LANG,
   GOOGLE_TRANSLATE_LANGUAGES,
-  languageByCode,
   languageDisplayName,
   languageMatchesSearch,
   normalizeLanguageSearchText,
@@ -24,6 +23,8 @@ type LanguageComboboxProps = {
   uiLanguage?: string;
   /** Whether automatic language detection can be selected. */
   includeAuto?: boolean;
+  /** 自动模式下实际识别或选择的语言，只影响收起时的显示。 */
+  resolvedLanguage?: string;
   /** Optional trigger styling. */
   className?: string;
   /** Accessible name for the language selector. */
@@ -38,6 +39,7 @@ export function LanguageCombobox({
   labels,
   uiLanguage,
   includeAuto = false,
+  resolvedLanguage,
   className,
   ariaLabel,
   onChange,
@@ -46,13 +48,11 @@ export function LanguageCombobox({
   const [query, setQuery] = useState("");
   const listRef = useRef<HTMLDivElement | null>(null);
   const normalizedValue = normalizeLangCode(value);
-  const selectedLanguage = languageByCode(normalizedValue);
-  const selectedLabel =
-    includeAuto && normalizedValue === AUTO_SOURCE_LANG
-      ? labels.autoDetectLanguage
-      : selectedLanguage
-        ? languageDisplayName(selectedLanguage.code, uiLanguage)
-        : normalizedValue || labels.noTarget;
+  const isAuto = includeAuto && normalizedValue === AUTO_SOURCE_LANG;
+  const displayedCode = (isAuto && resolvedLanguage) || normalizedValue;
+  const selectedLabel = displayedCode === AUTO_SOURCE_LANG && isAuto
+    ? labels.autoDetectLanguage
+    : languageDisplayName(displayedCode, uiLanguage) || labels.noTarget;
   const filteredLanguages = useMemo(() => {
     const normalizedQuery = normalizeLanguageSearchText(query);
     if (!normalizedQuery) return GOOGLE_TRANSLATE_LANGUAGES;
@@ -105,6 +105,7 @@ export function LanguageCombobox({
           className={cn("language-combobox-trigger", className)}
           variant="secondary"
           aria-label={ariaLabel}
+          title={isAuto && selectedLabel !== labels.autoDetectLanguage ? `${labels.autoDetectLanguage} · ${selectedLabel}` : selectedLabel}
         >
           <span>{selectedLabel}</span>
           <ChevronDown size={14} aria-hidden="true" />

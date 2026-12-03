@@ -1,7 +1,6 @@
 import { desktopPlatform, type DesktopPlatform } from "@/lib/tauri";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft,
   ExternalLink,
   Keyboard,
   MonitorCog,
@@ -10,7 +9,7 @@ import {
   Stethoscope,
   Volume2,
 } from "lucide-react";
-import { Link } from "@tanstack/react-router";
+import { formatShortcutForPlatform, normalizeShortcutForConfig } from "@/lib/shortcut";
 import { labelsForLanguage } from "@/lib/labels";
 import {
   useConfigQuery,
@@ -20,7 +19,7 @@ import type { AppConfig, HotkeyConfig } from "@/lib/types";
 import { useWorkspaceState } from "@/app/workspace-state";
 import { openSystemSettings } from "@/lib/api";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Field, FieldHint, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
@@ -252,14 +251,7 @@ export function SettingsPage() {
   return (
     <Card className="settings-card">
       <CardHeader className="settings-header">
-        <div className="settings-title-row">
-          <Button asChild variant="ghost" size="icon" aria-label={labels.backHome}>
-            <Link to="/">
-              <ArrowLeft size={17} />
-            </Link>
-          </Button>
-          <CardTitle>{labels.settings}</CardTitle>
-        </div>
+        <h1 className="page-title">{labels.settings}</h1>
       </CardHeader>
       <CardContent className="settings-shell">
         <nav className="settings-tab-list" aria-label={labels.settings}>
@@ -997,157 +989,6 @@ function normalizeShortcutCode(code: string) {
 function isShortcutModifierKey(key: string) {
   return ["Alt", "Control", "Meta", "OS", "Shift", "Super"].includes(key);
 }
-
-// 配置仍保存后端可解析的快捷键名，输入框只按当前系统翻译显示名称。
-function formatShortcutForPlatform(value: string, platform: DesktopPlatform) {
-  return value
-    .split("+")
-    .map((token) => formatShortcutTokenForPlatform(token, platform))
-    .join("+");
-}
-
-function formatShortcutTokenForPlatform(
-  token: string,
-  platform: DesktopPlatform,
-) {
-  const trimmed = token.trim();
-  const normalized = shortcutTokenLookupKey(trimmed);
-  const modifier = formatShortcutModifierForPlatform(normalized, platform);
-  if (modifier) return modifier;
-  const key = formatShortcutKeyForPlatform(normalized, platform);
-  if (key) return key;
-  if (trimmed.length === 1) return trimmed.toUpperCase();
-  return trimmed;
-}
-
-function formatShortcutModifierForPlatform(
-  token: string,
-  platform: DesktopPlatform,
-) {
-  switch (token) {
-    case "alt":
-    case "option":
-      return platform === "macos" ? "Option" : "Alt";
-    case "cmd":
-    case "command":
-    case "meta":
-    case "super":
-      if (platform === "macos") return "Command";
-      return platform === "windows" ? "Win" : "Super";
-    case "cmdorctrl":
-    case "commandorcontrol":
-    case "commandorctrl":
-    case "cmdorcontrol":
-      return platform === "macos" ? "Command" : "Ctrl";
-    case "control":
-    case "ctrl":
-      return platform === "macos" ? "Control" : "Ctrl";
-    case "shift":
-      return "Shift";
-    default:
-      return "";
-  }
-}
-
-function formatShortcutKeyForPlatform(
-  token: string,
-  platform: DesktopPlatform,
-) {
-  switch (token) {
-    case "arrowdown":
-    case "down":
-      return "Down";
-    case "arrowleft":
-    case "left":
-      return "Left";
-    case "arrowright":
-    case "right":
-      return "Right";
-    case "arrowup":
-    case "up":
-      return "Up";
-    case "backspace":
-      return platform === "macos" ? "Delete" : "Backspace";
-    case "delete":
-      return platform === "macos" ? "Forward Delete" : "Delete";
-    case "enter":
-    case "return":
-      return platform === "macos" ? "Return" : "Enter";
-    case "esc":
-    case "escape":
-      return "Esc";
-    case "pagedown":
-      return "Page Down";
-    case "pageup":
-      return "Page Up";
-    case "space":
-      return "Space";
-    default:
-      return "";
-  }
-}
-
-function normalizeShortcutForConfig(value: string) {
-  return value
-    .split("+")
-    .map(normalizeShortcutTokenForConfig)
-    .join("+");
-}
-
-function normalizeShortcutTokenForConfig(token: string) {
-  const trimmed = token.trim();
-  if (!trimmed) return "";
-  const normalized = shortcutTokenLookupKey(trimmed);
-  const configName = SHORTCUT_CONFIG_TOKEN_NAMES[normalized];
-  if (configName) return configName;
-  if (/^f\d{1,2}$/.test(normalized)) return normalized.toUpperCase();
-  if (trimmed.length === 1) return trimmed.toUpperCase();
-  return trimmed;
-}
-
-function shortcutTokenLookupKey(token: string) {
-  return token.toLowerCase().replace(/\s+/g, "");
-}
-
-const SHORTCUT_CONFIG_TOKEN_NAMES: Record<string, string> = {
-  alt: "Alt",
-  arrowdown: "Down",
-  arrowleft: "Left",
-  arrowright: "Right",
-  arrowup: "Up",
-  backspace: "Backspace",
-  cmd: "Cmd",
-  cmdorcontrol: "CmdOrCtrl",
-  cmdorctrl: "CmdOrCtrl",
-  command: "Cmd",
-  commandorcontrol: "CmdOrCtrl",
-  commandorctrl: "CmdOrCtrl",
-  control: "Ctrl",
-  ctrl: "Ctrl",
-  delete: "Delete",
-  down: "Down",
-  end: "End",
-  enter: "Enter",
-  esc: "Escape",
-  escape: "Escape",
-  forwarddelete: "Delete",
-  home: "Home",
-  insert: "Insert",
-  left: "Left",
-  meta: "Super",
-  option: "Alt",
-  pagedown: "PageDown",
-  pageup: "PageUp",
-  return: "Enter",
-  right: "Right",
-  shift: "Shift",
-  space: "Space",
-  super: "Super",
-  tab: "Tab",
-  up: "Up",
-  win: "Super",
-  windows: "Super",
-};
 
 function applyDocumentTheme(theme?: string) {
   document.documentElement.dataset.theme = theme?.trim() || "system";

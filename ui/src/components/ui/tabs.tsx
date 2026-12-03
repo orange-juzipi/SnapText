@@ -2,39 +2,34 @@ import { Link } from "@tanstack/react-router";
 import type * as React from "react";
 import { cn } from "@/lib/cn";
 
+/** 提供主窗口的导航区域，布局由桌面或窄屏样式控制。 */
 export function TabsNav({ className, ...props }: React.HTMLAttributes<HTMLElement>) {
-  return (
-    <nav
-      className={cn(
-        "flex min-w-0 max-w-full overflow-x-auto rounded-lg border border-border bg-secondary p-1",
-        className,
-      )}
-      {...props}
-    />
-  );
+  return <nav className={cn("rail-nav", className)} {...props} />;
 }
 
+/** 使用完整路径匹配，在收起文字的导航栏中仍保留可访问名称。 */
 export function TabsLink({
-  className,
   to,
+  label,
   children,
 }: {
-  className?: string;
+  /** 点击后打开的页面路径。 */
   to: string;
+  /** 页面名称，同时用作紧凑导航的提示。 */
+  label: string;
+  /** 标识页面的图标。 */
   children: React.ReactNode;
 }) {
   return (
     <Link
       to={to}
-      className={cn(
-        "inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-md px-3 text-sm font-semibold text-muted-foreground transition-[background-color,box-shadow,color] duration-[var(--motion-base)] ease-[var(--ease-out-quart)] hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring [&_svg]:shrink-0",
-        className,
-      )}
-      activeProps={{
-        className: "bg-card text-foreground shadow-xs",
-      }}
+      className="rail-link"
+      activeOptions={{ exact: true, includeSearch: false }}
+      aria-label={label}
+      title={label}
     >
       {children}
+      <span>{label}</span>
     </Link>
   );
 }

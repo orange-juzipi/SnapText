@@ -11,6 +11,7 @@ import {
   Download,
   FileText,
   RefreshCw,
+  Search,
   Trash2,
   X,
 } from "lucide-react";
@@ -26,8 +27,9 @@ import { copyText } from "@/lib/tauri";
 import { useWorkspaceState } from "@/app/workspace-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Select } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { HistoryRecord } from "@/lib/types";
@@ -134,12 +136,23 @@ export function HistoryPage() {
     <Card className="history-card">
       <CardHeader className="history-header">
         <div className="history-title-copy">
-          <CardTitle>{labels.history}</CardTitle>
+          <h1 className="page-title">{labels.history}</h1>
           <span className="history-count" aria-live="polite">
             {historyQuery.isFetching ? labels.historyLoading : `${items.length}/${HISTORY_LIMIT}`}
           </span>
         </div>
         <div className="history-header-actions">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button disabled={items.length === 0 || Boolean(dateFilterError)}>
+                <Download size={15} />{labels.exportHistory}<ChevronDown size={13} />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={() => handleExport("markdown")}>{labels.exportMarkdown}</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => handleExport("json")}>{labels.exportJson}</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           <HistoryIconButton
             disabled={historyQuery.isFetching || Boolean(dateFilterError)}
             label={labels.refresh}
@@ -147,22 +160,24 @@ export function HistoryPage() {
           >
             <RefreshCw size={16} className={historyQuery.isFetching ? "history-refresh-spinning" : undefined} />
           </HistoryIconButton>
-          <Button onClick={() => void handleClear()} variant="destructive" disabled={isClearDisabled}>
+          <Button className="history-delete" onClick={() => void handleClear()} variant="ghost" disabled={isClearDisabled}>
             <Trash2 size={16} />
             {labels.clear}
           </Button>
         </div>
       </CardHeader>
       <CardContent className="history-content">
-          <div className="history-filter-stack">
+        <div className="history-filter-stack">
           <div className="history-toolbar" role="search">
-            <Input
-              aria-label={labels.searchHistory}
-              className="history-search-input"
-              placeholder={labels.searchHistory}
-              value={queryText}
-              onChange={(event) => setQueryText(event.target.value)}
-            />
+            <label className="history-search">
+              <Search size={15} aria-hidden="true" />
+              <Input
+                aria-label={labels.searchHistory}
+                placeholder={labels.searchHistory}
+                value={queryText}
+                onChange={(event) => setQueryText(event.target.value)}
+              />
+            </label>
             <Select
               aria-label={labels.sourceType}
               className="history-source-select"
@@ -215,26 +230,6 @@ export function HistoryPage() {
                 <TooltipContent>{labels.clearDateFilters}</TooltipContent>
               </Tooltip>
             ) : null}
-            <div className="history-export-actions">
-              <Button
-                disabled={items.length === 0 || Boolean(dateFilterError)}
-                size="sm"
-                type="button"
-                onClick={() => handleExport("markdown")}
-              >
-                <Download size={15} />
-                {labels.exportMarkdown}
-              </Button>
-              <Button
-                disabled={items.length === 0 || Boolean(dateFilterError)}
-                size="sm"
-                type="button"
-                onClick={() => handleExport("json")}
-              >
-                <Download size={15} />
-                {labels.exportJson}
-              </Button>
-            </div>
           </div>
 
           {dateFilterError ? (
@@ -261,9 +256,7 @@ export function HistoryPage() {
           <div className="history-empty-state">
             <FileText className="mx-auto mb-3 text-muted-foreground" size={28} />
             <strong className="text-sm">{isFiltered ? labels.historySearchEmpty : labels.noHistoryTitle}</strong>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {isFiltered ? labels.historySearchEmpty : labels.noHistoryDescription}
-            </p>
+            {!isFiltered && <p className="mt-1 text-sm text-muted-foreground">{labels.noHistoryDescription}</p>}
           </div>
         ) : items.length > 0 ? (
           <ol className="history-record-list">
@@ -299,7 +292,7 @@ export function HistoryPage() {
                       disabled={deleteMutation.isPending}
                       label={labels.deleteHistoryItem}
                       onClick={() => void handleDelete(item)}
-                      variant="destructive"
+                      variant="ghost"
                     >
                       <Trash2 size={15} />
                     </HistoryIconButton>
@@ -666,11 +659,16 @@ function HistoryIconButton({
   onClick,
   variant = "secondary",
 }: {
+  /** 表示历史操作的图标。 */
   children: React.ReactNode;
+  /** 数据无效或操作进行中时禁用。 */
   disabled?: boolean;
+  /** 辅助名称与悬停提示。 */
   label: string;
+  /** 执行当前记录的操作。 */
   onClick: () => void;
-  variant?: "secondary" | "destructive";
+  /** 复用按钮组件提供的视觉层级。 */
+  variant?: React.ComponentProps<typeof Button>["variant"];
 }) {
   const button = (
     <Button

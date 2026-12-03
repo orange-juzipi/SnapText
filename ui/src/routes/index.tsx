@@ -1,19 +1,20 @@
+import * as Popover from "@radix-ui/react-popover";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type * as React from "react";
 import {
   ArrowLeftRight,
+  Cloud,
+  CornerDownLeft,
   ChevronDown,
   Copy,
   Crosshair,
   ImagePlus,
-  Languages,
   LoaderCircle,
-  Maximize2,
   Mic,
   MoreHorizontal,
   Pin,
   RefreshCw,
-  ScanText,
+  ScanLine,
   Volume2,
   X,
 } from "lucide-react";
@@ -29,12 +30,10 @@ import {
   publishResultSnapshot,
 } from "@/lib/api";
 import { translatorProviderDetailLabel } from "@/lib/format";
-import { labelsForLanguage } from "@/lib/labels";
+import { labelsForLanguage, type Labels } from "@/lib/labels";
 import {
   AUTO_SOURCE_LANG,
   detectSourceLang,
-  languageDisplayName,
-  looksLikeChinese,
   normalizeTargetLang,
   resolveSourceLang,
   resolveSourceSpeechLang,
@@ -61,9 +60,12 @@ import { useWorkspaceState } from "@/app/workspace-state";
 import { ProviderDialog } from "@/components/provider-settings";
 import { mergeProviderConfig, sanitizeProviderConfig } from "@/lib/translation-provider";
 import { DictionaryPanel } from "@/components/dictionary-panel";
+import { ImageAttachment, ImagePickerButton, type ImageInput } from "@/components/image-import";
+import { Switch } from "@/components/ui/switch";
 import { LanguageCombobox } from "@/components/language-combobox";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import {
   Dialog,
   DialogContent,
@@ -77,18 +79,6 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 type SpeechAccent = "american" | "british";
-/** Holds a validated image payload and its intrinsic dimensions for OCR. */
-type ImageInput = {
-  /** Data URL accepted by the Tauri image commands and used for the preview. */
-  dataUrl: string;
-  /** Natural image width in pixels, used as the full-image OCR region. */
-  width: number;
-  /** Natural image height in pixels, used as the full-image OCR region. */
-  height: number;
-  /** Original file name shown beside the preview. */
-  name: string;
-};
-
 /** Stores the temporary selection drawn over an imported image preview. */
 type ImageCropSelection = {
   /** Left edge in preview CSS pixels. */
@@ -157,10 +147,12 @@ export function WorkspacePage() {
     /** Resolved target language used by the failed request. */
     targetLang: string;
   } | null>(null);
-  const imageFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [draggingFile, setDraggingFile] = useState(false);
   const imageLoadIdRef = useRef(0);
   const imageCropSelectionBeforeDragRef = useRef<ImageCropSelection | null>(null);
   const sourceTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  // 普通关闭时返回校对按钮，选择某行后则把键盘交给原文编辑器。
+  const reviewReturnFocusRef = useRef<HTMLButtonElement | HTMLTextAreaElement | null>(null);
   const voiceInputActiveRef = useRef(false);
   const voiceInputBaseTextRef = useRef("");
   const voiceInputDraftRef = useRef("");
@@ -181,10 +173,6 @@ export function WorkspacePage() {
   const translationRunIdRef = useRef(0);
   const detectedSourceLang = detectSourceLang(workspace.textInput);
   const sourceSpeechLang = resolveSourceSpeechLang(workspace.textInput, workspace.sourceLang);
-  const detectedSourceLabel =
-    detectedSourceLang === AUTO_SOURCE_LANG
-      ? labels.detectedLanguageAuto
-      : languageDisplayName(detectedSourceLang, configQuery.data?.ui.language);
   const speechReady =
     Boolean(configQuery.data) && isSpeechSupported(configQuery.data?.speech);
   const hasSourceText = Boolean(workspace.textInput.trim());
@@ -193,14 +181,6 @@ export function WorkspacePage() {
     () => Array.from(workspace.textInput.replace(/\s/g, "")).length,
     [workspace.textInput],
   );
-  const sourcePinyin = useMemo(() => {
-    const sourceText = workspace.textInput.trim();
-    if (!sourceText || !looksLikeChinese(sourceText)) return "";
-    return pinyin(sourceText, {
-      nonZh: "removed",
-      toneType: "symbol",
-    }).replace(/\s+/g, " ").trim();
-  }, [workspace.textInput]);
   const lowConfidenceLines = useMemo(
     () => workspace.snapshot.textLines
       .map((line, index) => ({ line, index }))
@@ -222,7 +202,20 @@ export function WorkspacePage() {
       !translateTextMutation.isPending,
   );
   const autoTranslateEnabled = configQuery.data?.ui.auto_translate ?? true;
+  const showTranslateButton = !autoTranslateEnabled || workspace.snapshot.requiresReview;
+  const translationUnavailable = !hasSourceText || workspace.ocrLoading || workspace.translating || translateTextMutation.isPending;
+  const recognizedLines = workspace.ocrLoading ? 0 : workspace.snapshot.textLines.length;
+  const sourceStats = recognizedLines
+    ? labels.ocrDetectedSummary.replace("{lines}", String(recognizedLines)).replace("{characters}", String(sourceCharacterCount))
+    : labels.characterCount.replace("{count}", String(sourceCharacterCount));
+  // 已完成的结果使用实际返回的语言，正在输入时显示下一次翻译的目标。
+  const resultLanguage = hasTranslationText && workspace.snapshot.sourceText === workspace.textInput
+    ? workspace.snapshot.targetLang
+    : hasSourceText ? resolveTargetLang(workspace.textInput, workspace.targetLang) : undefined;
   const canPinResult = workspace.pinned || hasTranslationText;
+  const providerName = translatorProviderDetailLabel(
+    configQuery.data?.translator.provider, configQuery.data?.translator.snaptext_cloud.endpoint, labels,
+  );
 
   useEffect(() => {
     textInputRef.current = workspace.textInput;
@@ -510,15 +503,24 @@ export function WorkspacePage() {
     }
   }
 
-  /** Handles files selected through the hidden file picker. */
-  function handleImageFileChange(event: React.ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    if (file) void loadImageFile(file);
-    event.target.value = "";
+  /** 只为外部文件启用投放提示，保留编辑器的原生文本拖放。 */
+  function handleFileDrag(event: React.DragEvent<HTMLElement>) {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    setDraggingFile(true);
   }
 
-  /** Accepts an image dropped onto the source panel. */
-  function handleImageDrop(event: React.DragEvent<HTMLDivElement>) {
+  /** 拖入文件经过子控件时，保持整个工作台的投放提示。 */
+  function handleFileLeave(event: React.DragEvent<HTMLElement>) {
+    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+    setDraggingFile(false);
+  }
+
+  /** 在工作台内释放文件后，通过统一的导入流程加载图片。 */
+  function handleImageDrop(event: React.DragEvent<HTMLElement>) {
+    setDraggingFile(false);
+    if (!event.dataTransfer.files.length) return;
     event.preventDefault();
     const file = Array.from(event.dataTransfer.files).find((candidate) => candidate.type.startsWith("image/"));
     if (file) void loadImageFile(file);
@@ -526,7 +528,7 @@ export function WorkspacePage() {
   }
 
   /** Accepts an image pasted from the system clipboard without swallowing text paste. */
-  function handleImagePaste(event: React.ClipboardEvent<HTMLTextAreaElement>) {
+  function handleImagePaste(event: React.ClipboardEvent<HTMLElement>) {
     const file = Array.from(event.clipboardData.files).find((candidate) => candidate.type.startsWith("image/"));
     if (!file) return;
     event.preventDefault();
@@ -663,6 +665,19 @@ export function WorkspacePage() {
     workspace.setStatus(labels.ready);
   }
 
+  /** 记住校对入口，使 Escape 和关闭按钮都能还原键盘焦点。 */
+  function openOcrReview(event: React.MouseEvent<HTMLButtonElement>) {
+    reviewReturnFocusRef.current = event.currentTarget;
+    setOcrReviewOpen(true);
+  }
+
+  /** 校对弹层释放焦点后，选中的原文可直接覆盖输入。 */
+  function restoreOcrReviewFocus(event: Event) {
+    event.preventDefault();
+    reviewReturnFocusRef.current?.focus();
+    reviewReturnFocusRef.current = null;
+  }
+
   /** Selects one low-confidence OCR line in the editable source textarea. */
   function handleLocateOcrLine(lineIndex: number) {
     const line = workspace.snapshot.textLines[lineIndex];
@@ -673,9 +688,9 @@ export function WorkspacePage() {
     }
     const range = ocrLineSelectionRange(workspace.textInput, workspace.snapshot.textLines, lineIndex);
     if (!range) return;
-    setOcrReviewOpen(false);
-    sourceTextareaRef.current.focus();
+    reviewReturnFocusRef.current = sourceTextareaRef.current;
     sourceTextareaRef.current.setSelectionRange(range.start, range.end);
+    setOcrReviewOpen(false);
     workspace.setStatus(`${labels.ocrLineLocated}: ${line.text}`);
   }
 
@@ -689,6 +704,7 @@ export function WorkspacePage() {
     }
   }
 
+  /** 从工作台标题栏启动原生截图选区。 */
   async function handleStartOverlay() {
     try {
       await startScreenshotOverlay();
@@ -702,6 +718,7 @@ export function WorkspacePage() {
     }
   }
 
+  /** 复制当前译文，并在完成后提供桌面提示。 */
   async function handleCopyResult() {
     if (!workspace.snapshot.result.trim()) {
       workspace.showError(labels.noResultToCopy);
@@ -716,6 +733,7 @@ export function WorkspacePage() {
     }
   }
 
+  /** 清除当前输入并停止关联的语音操作。 */
   function handleClearSourceText() {
     stopSpeech();
     setActiveSpeechKey(null);
@@ -724,6 +742,7 @@ export function WorkspacePage() {
     workspace.setStatus(labels.sourceTextCleared);
   }
 
+  /** 交换两栏内容及对应语言，保留已完成的结果。 */
   function handleSwapTranslation() {
     const nextTextInput = workspace.snapshot.result.trim();
     if (!nextTextInput || !canSwapTranslation) return;
@@ -745,12 +764,24 @@ export function WorkspacePage() {
     });
   }
 
+  /** 快捷开关与设置页共用配置缓存、串行保存及失败回滚。 */
+  function changeAutoTranslate(checked: boolean) {
+    const config = configQuery.data;
+    if (!config) return;
+    updateConfigMutation.mutate(
+      { ...config, ui: { ...config.ui, auto_translate: checked } },
+      { onError: (error) => workspace.showError(errorMessage(error)) },
+    );
+  }
+
+  /** 打开当前工作台关联的翻译服务设置。 */
   function handleConfigureProvider() {
     if (!configQuery.data) return;
     setProviderSaveError("");
     setProviderDialogOpen(true);
   }
 
+  /** 将服务商修改合并进当前配置，保留其他工作台偏好。 */
   async function saveProviderConfig(nextConfig: NonNullable<typeof configQuery.data>) {
     if (!configQuery.data) return;
     try {
@@ -887,6 +918,7 @@ export function WorkspacePage() {
     workspace.setTextInput(nextText);
   }
 
+  /** 根据文本语言和发音偏好生成各栏的朗读操作。 */
   function renderSpeechButtons(text: string, lang: string, scope: "source" | "translation", label: string) {
     const speechText = text.trim();
     // 空态不展示播放入口，避免把占位提示误认为可朗读内容。
@@ -938,6 +970,7 @@ export function WorkspacePage() {
     );
   }
 
+  /** 创建或收起展示当前译文的原生置顶窗口。 */
   async function handleTogglePin() {
     if (workspace.pinned) {
       try {
@@ -970,226 +1003,80 @@ export function WorkspacePage() {
 
   return (
     <>
-    <section className="workspace-page workspace-grid">
-      <section className="workspace-panel workspace-panel-source">
-        <div className="workspace-panel-toolbar">
-          <div className="workspace-badge-row workspace-language-row">
-            <span className="workspace-detected-language">
-              {labels.detectedLanguage}: {detectedSourceLabel}
-            </span>
+    <section
+      className="translation-desk"
+      aria-labelledby="workspace-title"
+      onDragOver={handleFileDrag}
+      onDragLeave={handleFileLeave}
+      onDrop={handleImageDrop}
+      onPaste={handleImagePaste}
+    >
+      <header className="desk-heading">
+        <h1 className="page-title" id="workspace-title">{labels.workspaceTitle}</h1>
+        <div className="desk-heading-actions">
+          <ImagePickerButton labels={labels} busy={imageProcessing} onFile={loadImageFile} />
+          <Button className="capture-action" variant="primary" onClick={handleStartOverlay}>
+            <ScanLine size={17} aria-hidden="true" />{labels.screenshotAction}
+          </Button>
+        </div>
+      </header>
+      {imageInput && (
+        <ImageAttachment
+          image={imageInput}
+          labels={labels}
+          previewFilter={`${imagePreprocess.grayscale ? "grayscale(1) " : ""}contrast(${imagePreprocess.contrast})`}
+          busy={imageProcessing}
+          settingsOpen={imageSettingsOpen}
+          processLabel={usesCloudOcr ? labels.cloudImageTranslate : labels.imageOcrAndTranslate}
+          onPreview={() => setImageViewerOpen(true)}
+          onProcess={() => void handleImageProcess(true)}
+          onSettings={() => setImageSettingsOpen(true)}
+        />
+      )}
+      <div className="editor-spread">
+        {draggingFile && !imageProcessing && (
+          <div className="desk-drop-overlay" role="status"><ImagePlus size={28} aria-hidden="true" />{labels.imageDropAction}</div>
+        )}
+        <section className="editor-pane" aria-labelledby="source-title">
+          <header className="pane-heading">
+            <div className="pane-title-group">
+              <h2 id="source-title">{labels.sourceText}</h2>
+              {recognizedLines > 0 && lowConfidenceLines.length > 0 && (
+                <button
+                  className="review-action" type="button" aria-haspopup="dialog" aria-expanded={ocrReviewOpen}
+                  title={labels.ocrConfidenceReview} onClick={openOcrReview}
+                >
+                  <Crosshair size={13} aria-hidden="true" />{labels.reviewLines.replace("{count}", String(lowConfidenceLines.length))}
+                </button>
+              )}
+            </div>
             <LanguageCombobox
               ariaLabel={labels.sourceLanguage}
-              className="workspace-language-select"
+              className="desk-language"
               includeAuto
               labels={labels}
+              resolvedLanguage={detectedSourceLang}
               uiLanguage={configQuery.data?.ui.language}
               value={workspace.sourceLang}
               onChange={workspace.setSourceLang}
             />
-          </div>
-          <div className="workspace-actions">
-            <input
-              ref={imageFileInputRef}
-              accept="image/png,image/jpeg,image/webp"
-              className="sr-only"
-              type="file"
-              onChange={handleImageFileChange}
-            />
-            <IconTooltipButton
-              disabled={imageProcessing}
-              label={labels.selectImage}
-              onClick={() => imageFileInputRef.current?.click()}
-            >
-              <ImagePlus size={16} />
-            </IconTooltipButton>
-            <IconTooltipButton label={labels.startOverlay} onClick={handleStartOverlay}>
-              <ScanText size={16} />
-            </IconTooltipButton>
-          </div>
-        </div>
-        <div
-          className={[
-            "workspace-source-body",
-            imageInput ? "has-image-input" : "",
-            workspace.snapshot.textLines.length > 0 && !workspace.ocrLoading ? "has-ocr-summary" : "",
-          ].filter(Boolean).join(" ")}
-          onDragOver={(event) => event.preventDefault()}
-          onDrop={handleImageDrop}
-        >
-          {imageInput ? (
-            <div className="workspace-image-panel" aria-busy={imageProcessing}>
-              <button
-                className="workspace-image-thumbnail-button"
-                type="button"
-                aria-label={labels.viewImage}
-                onClick={() => setImageViewerOpen(true)}
-              >
-                <img
-                  className="workspace-image-preview"
-                  src={imageInput.dataUrl}
-                  alt={labels.imagePreviewAlt}
-                  draggable={false}
-                  style={{
-                    filter: `${imagePreprocess.grayscale ? "grayscale(1) " : ""}contrast(${imagePreprocess.contrast})`,
-                  }}
-                />
-                <span className="workspace-image-zoom-hint" aria-hidden="true">
-                  <Maximize2 size={14} />
-                </span>
-              </button>
-              <div className="workspace-image-summary">
-                <strong title={imageInput.name}>{imageInput.name}</strong>
-                <span>{imageInput.width} x {imageInput.height}px</span>
-                <div className="workspace-image-summary-actions">
-                  <Button
-                    className="workspace-image-translate-button"
-                    disabled={imageProcessing}
-                    size="sm"
-                    type="button"
-                    variant="primary"
-                    onClick={() => void handleImageProcess(true)}
-                  >
-                    <Languages size={14} />
-                    {usesCloudOcr ? labels.cloudImageTranslate : labels.imageOcrAndTranslate}
-                  </Button>
-                  <Button
-                    aria-expanded={imageSettingsOpen}
-                    aria-controls="workspace-image-preprocess"
-                    className="workspace-image-more-button"
-                    disabled={imageProcessing}
-                    size="sm"
-                    type="button"
-                    variant="ghost"
-                    onClick={() => setImageSettingsOpen((open) => !open)}
-                  >
-                    <MoreHorizontal size={15} />
-                    {labels.more}
-                  </Button>
-                </div>
-              </div>
-            </div>
-          ) : (
-            <button
-              className="workspace-image-dropzone"
-              type="button"
-              onClick={() => imageFileInputRef.current?.click()}
-            >
-              <ImagePlus size={18} aria-hidden="true" />
-              <span>{labels.imageDropHint}</span>
-            </button>
-          )}
-
-          {workspace.snapshot.textLines.length > 0 && !workspace.ocrLoading ? (
-            <div className="workspace-ocr-summary" aria-live="polite">
-              <span className="workspace-ocr-summary-copy">
-                {labels.ocrDetectedSummary
-                  .replace("{lines}", String(workspace.snapshot.textLines.length))
-                  .replace("{characters}", String(sourceCharacterCount))}
-              </span>
-              <div className="workspace-ocr-summary-actions">
-                {workspace.snapshot.requiresReview ? (
-                  <span className="workspace-ocr-summary-status is-pending">{labels.ocrNeedsReview}</span>
-                ) : isOcrTextEdited ? (
-                  <span className="workspace-ocr-summary-status">{labels.ocrTextEdited}</span>
-                ) : null}
-                {lowConfidenceLines.length > 0 ? (
-                  <Button
-                    aria-expanded={ocrReviewOpen}
-                    size="sm"
-                    type="button"
-                    variant="ghost"
-                    onClick={() => setOcrReviewOpen(true)}
-                  >
-                    <Crosshair size={14} />
-                    {labels.ocrConfidenceReview} · {lowConfidenceLines.length}
-                  </Button>
-                ) : null}
-              </div>
-            </div>
-          ) : null}
-
-          <div className="workspace-textarea-shell" aria-busy={workspace.ocrLoading}>
+          </header>
+          <div className="editor-body" aria-busy={workspace.ocrLoading}>
             <Textarea
               aria-label={labels.sourceText}
-              className={
-                workspace.ocrLoading
-                  ? "workspace-textarea workspace-source-textarea workspace-textarea-busy bg-control"
-                  : "workspace-textarea workspace-source-textarea bg-control"
-              }
+              className="desk-textarea"
               value={workspace.ocrLoading ? "" : workspace.textInput}
               onChange={(event) => handleSourceTextChange(event.target.value)}
               ref={sourceTextareaRef}
-              onPaste={handleImagePaste}
               onKeyDown={(event) => {
-                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) {
-                  return;
-                }
+                // Shift+Enter 保留换行；输入法正在组词时由系统处理回车。
+                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
                 event.preventDefault();
-                if (!workspace.translating && !translateTextMutation.isPending) {
-                  void handleTranslateText();
-                }
+                if (!workspace.translating && !translateTextMutation.isPending) void handleTranslateText();
               }}
               placeholder={workspace.ocrLoading ? labels.ocrSelectedRegion : labels.textInputPlaceholder}
               disabled={workspace.ocrLoading}
             />
-            {!workspace.ocrLoading ? (
-              <div className="workspace-source-footer">
-                {sourcePinyin ? (
-                  <div className="workspace-source-pinyin" aria-label={labels.sourcePinyin}>
-                    {sourcePinyin}
-                  </div>
-                ) : null}
-                <div className="workspace-source-footer-row">
-                  <div className="workspace-textarea-controls-left">
-                    {voiceInputAvailable ? (
-                      <IconTooltipButton
-                        className={voiceInputActive ? "workspace-voice-input-active" : undefined}
-                        disabled={workspace.translating || voiceInputStopping}
-                        label={voiceInputActive ? labels.stopVoiceInput : labels.startVoiceInput}
-                        onClick={handleToggleVoiceInput}
-                        pressed={voiceInputActive}
-                        variant="secondary"
-                      >
-                        <Mic size={16} />
-                      </IconTooltipButton>
-                    ) : null}
-                    {renderSpeechButtons(
-                      workspace.textInput,
-                      sourceSpeechLang,
-                      "source",
-                      labels.playSource,
-                    )}
-                    {(!autoTranslateEnabled || workspace.snapshot.requiresReview) && hasSourceText ? (
-                      <IconTooltipButton
-                        disabled={workspace.translating || translateTextMutation.isPending}
-                        label={labels.translateNow}
-                        onClick={() => void handleTranslateText()}
-                        variant="primary"
-                      >
-                        <Languages size={16} />
-                      </IconTooltipButton>
-                    ) : null}
-                  </div>
-                  {hasSourceText ? (
-                    <div className="workspace-source-count" aria-label={labels.sourceCharacterCount}>
-                      {sourceCharacterCount}
-                    </div>
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
-            {!workspace.ocrLoading && hasSourceText ? (
-              <div className="workspace-source-clear-control">
-                <IconTooltipButton
-                  className="workspace-textarea-control-button"
-                  disabled={workspace.translating}
-                  label={labels.clearSourceText}
-                  onClick={handleClearSourceText}
-                >
-                  <X size={16} />
-                </IconTooltipButton>
-              </div>
-            ) : null}
             {workspace.ocrLoading ? (
               // OCR happens outside the main window, so the source input needs its own busy state.
               <div className="workspace-textarea-loading" aria-live="polite">
@@ -1201,100 +1088,88 @@ export function WorkspacePage() {
               </div>
             ) : null}
           </div>
+          <footer className="pane-footer">
+            <div className="pane-tools">
+              {voiceInputAvailable && (
+                <IconTooltipButton
+                  disabled={workspace.translating || workspace.ocrLoading || voiceInputStopping}
+                  label={voiceInputActive ? labels.stopVoiceInput : labels.startVoiceInput}
+                  onClick={handleToggleVoiceInput}
+                  pressed={voiceInputActive}
+                  variant="ghost"
+                >
+                  <Mic size={16} />
+                </IconTooltipButton>
+              )}
+              {renderSpeechButtons(workspace.textInput, sourceSpeechLang, "source", labels.playSource)}
+              {detectedSourceLang === "zh_cn" && !workspace.ocrLoading && (
+                <SourcePinyin text={workspace.textInput} labels={labels} />
+              )}
+            </div>
+            <div className="pane-tools">
+              {hasSourceText && (showTranslateButton ? (
+                <IconTooltipButton disabled={workspace.translating || workspace.ocrLoading} label={labels.clearSourceText} onClick={handleClearSourceText} variant="ghost">
+                  <X size={15} />
+                </IconTooltipButton>
+              ) : (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button size="icon" variant="ghost" aria-label={labels.sourceActions} title={labels.sourceActions}><MoreHorizontal size={17} /></Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" side="top">
+                    <DropdownMenuItem disabled={translationUnavailable} onSelect={() => void handleTranslateText()}>
+                      <RefreshCw size={14} />{hasTranslationText ? labels.retranslate : labels.translateNow}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem disabled={workspace.translating || workspace.ocrLoading} onSelect={handleClearSourceText}>
+                      <X size={14} />{labels.clearSourceText}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              ))}
+              {showTranslateButton && (
+                <Button className="translate-action" size="sm" variant="primary" disabled={translationUnavailable} onClick={() => void handleTranslateText()}>
+                  {labels.translateNow}<CornerDownLeft size={13} aria-hidden="true" />
+                </Button>
+              )}
+            </div>
+          </footer>
+        </section>
+
+        <div className="editor-swap">
+          <IconTooltipButton disabled={!canSwapTranslation} label={labels.swapSourceTranslation} onClick={handleSwapTranslation} variant="ghost">
+            <ArrowLeftRight size={14} />
+          </IconTooltipButton>
         </div>
-      </section>
 
-      <div className="workspace-swap-button-wrap">
-        <IconTooltipButton
-          className="workspace-swap-button"
-          disabled={!canSwapTranslation}
-          label={labels.swapSourceTranslation}
-          onClick={handleSwapTranslation}
-        >
-          <ArrowLeftRight size={16} />
-        </IconTooltipButton>
-      </div>
-
-      <section className="workspace-panel">
-        <div className="workspace-panel-toolbar">
-          <div className="workspace-badge-row">
-            <button
-              type="button"
-              className="workspace-provider-label"
-              disabled={!configQuery.data}
-              onClick={handleConfigureProvider}
-              aria-label={`${labels.configureProvider}: ${translatorProviderDetailLabel(
-                configQuery.data?.translator.provider,
-                configQuery.data?.translator.snaptext_cloud.endpoint,
-                labels,
-              )}`}
-            >
-              <span>
-                {translatorProviderDetailLabel(
-                  configQuery.data?.translator.provider,
-                  configQuery.data?.translator.snaptext_cloud.endpoint,
-                  labels,
-                )}
-              </span>
-              <ChevronDown size={14} aria-hidden="true" />
-            </button>
+        <section className="editor-pane result-pane" aria-labelledby="translation-title">
+          <header className="pane-heading">
+            <h2 id="translation-title">{labels.translationText}</h2>
             <LanguageCombobox
               ariaLabel={labels.targetLanguage}
-              className="workspace-language-select"
+              className="desk-language"
               includeAuto
               labels={labels}
+              resolvedLanguage={resultLanguage}
               uiLanguage={configQuery.data?.ui.language}
               value={workspace.targetLang}
               onChange={workspace.setTargetLang}
             />
-          </div>
-          <div className="workspace-actions">
-            <IconTooltipButton
-              disabled={pinMutation.isPending || !canPinResult}
-              label={workspace.pinned ? labels.unpin : labels.pin}
-              onClick={handleTogglePin}
-              variant={workspace.pinned ? "primary" : "secondary"}
-            >
-              <Pin size={16} />
-            </IconTooltipButton>
-          </div>
-        </div>
-        <div className="workspace-result-scroll">
-          <div className="workspace-textarea-shell" aria-busy={workspace.translating}>
+          </header>
+          <div className="editor-body" aria-busy={workspace.translating}>
             <Textarea
               aria-label={labels.translationText}
-              className={
-                workspace.translating
-                  ? "workspace-textarea workspace-result-textarea workspace-textarea-busy bg-background text-[15px]"
-                  : "workspace-textarea workspace-result-textarea bg-background text-[15px]"
-              }
+              className="desk-textarea"
               value={workspace.translating ? "" : workspace.snapshot.result}
               readOnly
-              placeholder={workspace.translating ? labels.translating : labels.translationPlaceholder}
             />
-            {!workspace.translating ? (
-              <div className="workspace-result-footer">
-                <div className="workspace-textarea-controls-left">
-                  {renderSpeechButtons(
-                    workspace.snapshot.result,
-                    workspace.snapshot.targetLang || workspace.targetLang,
-                    "translation",
-                    labels.playTranslation,
-                  )}
-                </div>
+            {!workspace.translating && !hasTranslationText && !translationError && (
+              <div className="result-empty">
+                <span className="empty-pages" aria-hidden="true">
+                  <i className="empty-page-back">A</i><i className="empty-page-front">文</i>
+                </span>
+                <span>{labels.translationPlaceholder}</span>
               </div>
-            ) : null}
-            {!workspace.translating && hasTranslationText ? (
-              <div className="workspace-result-copy-control">
-                <IconTooltipButton
-                  className="workspace-textarea-control-button"
-                  label={labels.copy}
-                  onClick={handleCopyResult}
-                >
-                  <Copy size={16} />
-                </IconTooltipButton>
-              </div>
-            ) : null}
+            )}
             {workspace.translating ? (
               // Translation can follow OCR immediately, so the result box mirrors the same busy treatment.
               <div className="workspace-textarea-loading" aria-live="polite">
@@ -1336,8 +1211,42 @@ export function WorkspacePage() {
             labels={labels}
             onSpeakEntry={(entry, key) => handleSpeak(entry.headword, "en", key, undefined, entry.audio_url)}
           />
+          <footer className="pane-footer">
+            <div className="pane-tools">
+              {renderSpeechButtons(workspace.snapshot.result, workspace.snapshot.targetLang || workspace.targetLang, "translation", labels.playTranslation)}
+              <IconTooltipButton
+                disabled={pinMutation.isPending || !canPinResult}
+                label={workspace.pinned ? labels.unpin : labels.pin}
+                onClick={handleTogglePin}
+                pressed={workspace.pinned}
+                variant="ghost"
+              >
+                <Pin size={15} />
+              </IconTooltipButton>
+            </div>
+            <Button className="copy-action" disabled={!hasTranslationText || workspace.translating} size="sm" variant="ghost" onClick={handleCopyResult}>
+              <Copy size={14} />{labels.copyTranslation}
+            </Button>
+          </footer>
+        </section>
+      </div>
+      <footer className="desk-status">
+        <div className="desk-service">
+          <button type="button" className="service-picker" disabled={!configQuery.data} onClick={handleConfigureProvider} aria-label={`${labels.configureProvider}: ${providerName}`} title={providerName}>
+            <Cloud size={15} aria-hidden="true" /><span>{providerName}</span><ChevronDown size={12} aria-hidden="true" />
+          </button>
+          {hasSourceText && !workspace.ocrLoading && (
+            <span className="source-stats">
+              {sourceStats}
+              {workspace.snapshot.requiresReview ? ` · ${labels.ocrNeedsReview}` : isOcrTextEdited ? ` · ${labels.ocrTextEdited}` : ""}
+            </span>
+          )}
         </div>
-      </section>
+        <label className="desk-auto">
+          <span>{labels.autoTranslate}</span>
+          <Switch aria-label={labels.autoTranslate} checked={autoTranslateEnabled} disabled={!configQuery.data || updateConfigMutation.isPending} onCheckedChange={changeAutoTranslate} />
+        </label>
+      </footer>
     </section>
     {imageInput ? (
       <Dialog open={imageViewerOpen} onOpenChange={setImageViewerOpen}>
@@ -1504,7 +1413,7 @@ export function WorkspacePage() {
     ) : null}
     {lowConfidenceLines.length > 0 ? (
       <Dialog open={ocrReviewOpen} onOpenChange={setOcrReviewOpen}>
-        <DialogContent className="workspace-ocr-review-dialog">
+        <DialogContent className="workspace-ocr-review-dialog" onCloseAutoFocus={restoreOcrReviewFocus}>
           <DialogHeader>
             <DialogTitle>{labels.ocrConfidenceReview}</DialogTitle>
             <DialogDescription>
@@ -1556,6 +1465,32 @@ export function WorkspacePage() {
     </>
   );
 
+}
+
+/** 打开拼音时才转写原文，长文可在浮层内滚动和选取。 */
+function SourcePinyin({ text, labels }: {
+  /** 工作台当前的中文原文。 */
+  text: string;
+  /** 拼音按钮和浮层标题使用的界面文案。 */
+  labels: Labels;
+}) {
+  const [open, setOpen] = useState(false);
+  const reading = useMemo(() => open
+    ? pinyin(text, { nonZh: "removed", toneType: "symbol" }).replace(/\s+/g, " ").trim()
+    : "", [open, text]);
+  return (
+    <Popover.Root open={open} onOpenChange={setOpen}>
+      <Popover.Trigger asChild>
+        <Button size="sm" variant="ghost" aria-label={labels.sourcePinyin}>{labels.pinyinButton}</Button>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content className="desk-popover pinyin-popover" side="top" align="start" sideOffset={8} collisionPadding={12} aria-label={labels.sourcePinyin}>
+          <h3>{labels.sourcePinyin}</h3>
+          <p tabIndex={0}>{reading}</p>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+  );
 }
 
 /** Renders a speech control with a tonal active state instead of a primary-action fill. */

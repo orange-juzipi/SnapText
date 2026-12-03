@@ -1,6 +1,7 @@
+import * as Popover from "@radix-ui/react-popover";
 import { Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { Home, History, Settings } from "lucide-react";
+import { History, Keyboard, PanelsTopLeft, ScanText, Settings2 } from "lucide-react";
 import { useCallback, useEffect, useRef } from "react";
 import { useConfigQuery, useUpdateConfigMutation } from "@/lib/queries";
 import { labelsForLanguage } from "@/lib/labels";
@@ -11,6 +12,7 @@ import {
   resolveTargetLang,
 } from "@/lib/language";
 import { errorMessage } from "@/lib/errors";
+import { formatShortcutForPlatform } from "@/lib/shortcut";
 import { visibleProvider } from "@/lib/translation-provider";
 import { publishResultSnapshot, translateText } from "@/lib/api";
 import { runTranslationTask } from "@/lib/translation-task";
@@ -19,7 +21,7 @@ import { TabsLink, TabsNav } from "@/components/ui/tabs";
 import { Toast, ToastClose, ToastDescription, ToastTitle, ToastViewport } from "@/components/ui/toast";
 import { useWorkspaceState } from "@/app/workspace-state";
 import { events } from "@/lib/api";
-import { tauriListen } from "@/lib/tauri";
+import { desktopPlatform, tauriListen } from "@/lib/tauri";
 import type {
   HistoryRecord,
   OverlayOcrPayload,
@@ -34,7 +36,6 @@ export function AppShell() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
-  const hideHeader = pathname === "/settings";
   const configQuery = useConfigQuery();
   const updateConfig = useUpdateConfigMutation();
   const labels = labelsForLanguage(configQuery.data?.ui.language);
@@ -243,31 +244,47 @@ export function AppShell() {
   ]);
 
   return (
-    <main className={hideHeader ? "app-frame app-frame-no-header" : "app-frame"}>
-      {hideHeader ? null : (
-        <header className="app-header">
-          <div className="app-title-lockup">
-            <h1>SnapText</h1>
+    <div className="desktop-shell">
+      <aside className="navigation-rail">
+        <div className="rail-brand" aria-label="SnapText">
+          <span className="brand-symbol" aria-hidden="true"><ScanText size={22} /></span>
+          <span className="brand-name">SnapText</span>
+        </div>
+        <TabsNav aria-label={labels.mainNavigation}>
+          <TabsLink to="/" label={labels.workspaceNav}>
+            <PanelsTopLeft size={18} aria-hidden="true" />
+          </TabsLink>
+          <TabsLink to="/history" label={labels.history}>
+            <History size={18} aria-hidden="true" />
+          </TabsLink>
+          <div className="rail-bottom">
+            {configQuery.data && (
+              <Popover.Root>
+                <Popover.Trigger asChild>
+                  <button className="rail-link" type="button" aria-label={labels.settingsHotkeys} title={labels.settingsHotkeys}>
+                    <Keyboard size={18} aria-hidden="true" /><span>{labels.settingsHotkeys}</span>
+                  </button>
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Content className="desk-popover shortcut-popover" side="right" align="end" sideOffset={10} collisionPadding={12} aria-label={labels.settingsHotkeys}>
+                    <h3>{labels.settingsHotkeys}</h3>
+                    <dl>
+                      <ShortcutRow label={labels.sourceScreenshot} shortcut={configQuery.data.hotkeys.screenshot} />
+                      <ShortcutRow label={labels.sourceSelection} shortcut={configQuery.data.hotkeys.selection} />
+                    </dl>
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
+            )}
+            <TabsLink to="/settings" label={labels.settings}>
+              <Settings2 size={18} aria-hidden="true" />
+            </TabsLink>
           </div>
-          <TabsNav>
-            <TabsLink to="/">
-              <Home size={15} />
-              {labels.home}
-            </TabsLink>
-            <TabsLink to="/history">
-              <History size={15} />
-              {labels.history}
-            </TabsLink>
-            <TabsLink to="/settings">
-              <Settings size={15} />
-              {labels.settings}
-            </TabsLink>
-          </TabsNav>
-        </header>
-      )}
-      <div className="app-content">
+        </TabsNav>
+      </aside>
+      <main className="desktop-content">
         <Outlet />
-      </div>
+      </main>
       <ToastViewport>
         {workspace.toasts.map((toast) => (
           <Toast key={toast.id} className="relative pr-10" variant={toast.variant}>
@@ -277,6 +294,31 @@ export function AppShell() {
           </Toast>
         ))}
       </ToastViewport>
-    </main>
+    </div>
+  );
+}
+
+const MAC_KEY_SYMBOLS: Record<string, string> = {
+  Command: "⌘", Option: "⌥", Control: "⌃", Shift: "⇧", Return: "↵",
+};
+
+/** 从已保存的热键生成键帽，与设置页共用平台键名。 */
+function ShortcutRow({ label, shortcut }: {
+  /** 原生快捷操作的名称。 */
+  label: string;
+  /** 原生配置返回的按键组合。 */
+  shortcut: string;
+}) {
+  const platform = desktopPlatform();
+  const description = formatShortcutForPlatform(shortcut, platform);
+  return (
+    <div className="shortcut-row">
+      <dt>{label}</dt>
+      <dd title={description} aria-label={description}>
+        {description.split("+").map((key, index) => (
+          <kbd aria-hidden="true" key={index}>{platform === "macos" ? MAC_KEY_SYMBOLS[key] ?? key : key}</kbd>
+        ))}
+      </dd>
+    </div>
   );
 }
