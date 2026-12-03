@@ -35,7 +35,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
@@ -55,9 +55,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: "3.15"
 
       - name: Sync release version from tag
         if: startsWith(github.ref, 'refs/tags/')
@@ -135,13 +135,8 @@ jobs:
       - name: Install Tauri CLI
         shell: bash
         run: |
-          if command -v cargo-tauri >/dev/null 2>&1; then
-            cargo-tauri --version
-            exit 0
-          fi
-
           for attempt in 1 2 3; do
-            cargo install tauri-cli --locked && exit 0
+            make install-tauri-cli && exit 0
             if [[ "$attempt" == "3" ]]; then
               exit 1
             fi
@@ -172,7 +167,7 @@ jobs:
           esac
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_paths }}
@@ -188,18 +183,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Download macOS package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: snaptext-macos-ad-hoc-app
           path: release-assets
 
       - name: Download Windows package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: snaptext-windows-nsis
           path: release-assets

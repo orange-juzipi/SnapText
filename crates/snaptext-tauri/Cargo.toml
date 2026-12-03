@@ -41,6 +41,6 @@ windows = { workspace = true, features = [
 ] }
 
 [build-dependencies]
-tauri-build = { version = "2.6.3", features = [] }
+tauri-build = { version = "2.8.0", features = [] }
 
 [dev-dependencies]

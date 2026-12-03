@@ -5,6 +5,7 @@ BUN ?= bun
 CARGO ?= cargo
 
 TAURI_DIR := crates/snaptext-tauri
+TAURI_CLI_VERSION := 2.13.0
 LOCAL_CARGO_TAURI := .tools/bin/cargo-tauri
 PADDLE_VENV := .venv-paddle
 ifeq ($(OS),Windows_NT)
@@ -23,7 +24,7 @@ PADDLEX := $(PADDLE_BIN)/paddlex$(PADDLE_EXE)
 OCR_MODEL_FILES := $(addprefix models/,det.onnx cls.onnx rec.onnx rec_dict.txt manifest.json SHA256SUMS)
 
 .DEFAULT_GOAL := help
-.PHONY: help init install-onnx dev dev-local package
+.PHONY: help init install-tauri-cli install-onnx dev dev-local package
 
 help: ## 显示项目命令。
 	@awk 'BEGIN {FS = ":.*##"; printf "SnapText 命令:\n"} /^[a-zA-Z0-9_.-]+:.*##/ {printf "  %-12s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -34,11 +35,11 @@ init: ## 安装前端依赖、预取 Rust 依赖并安装仓库内 Tauri CLI。
 	@command -v $(CARGO) >/dev/null 2>&1 || { echo "未找到 $(CARGO)，请先安装 Rust toolchain。"; exit 1; }
 	cd ui && $(BUN) install --frozen-lockfile
 	$(CARGO) fetch --locked
-	@if [ ! -x "$(LOCAL_CARGO_TAURI)" ]; then \
-		$(CARGO) install tauri-cli --root .tools --locked; \
-	else \
-		$(CARGO_TAURI) --version; \
-	fi
+	$(MAKE) install-tauri-cli
+
+# Cargo 按版本复用已安装的 CLI，本地与 CI 打包共用此入口。
+install-tauri-cli:
+	$(CARGO) install tauri-cli --root .tools --locked --version $(TAURI_CLI_VERSION)
 
 # 已有模型或清单时只做校验，避免覆盖用户选择的模型。
 # macOS 的 Python 缺少默认证书文件时，使用系统 CA 证书完成 TLS 校验。
@@ -56,10 +57,7 @@ install-onnx: ## 安装并校验 SnapText 的 PaddleOCR ONNX 模型。
 			export SSL_CERT_FILE=/etc/ssl/cert.pem; \
 			export PIP_CERT="$${PIP_CERT:-$$SSL_CERT_FILE}"; \
 		fi; \
-		"$(PADDLE_VENV_PYTHON)" -m pip install -q paddlepaddle paddleocr paddlex; \
-		if [ ! -x "$(PADDLE_BIN)/paddle2onnx$(PADDLE_EXE)" ]; then \
-			"$(PADDLEX)" --install paddle2onnx; \
-		fi; \
+		"$(PADDLE_VENV_PYTHON)" -m pip install -q -r scripts/requirements-ocr.txt; \
 		. "$(PADDLE_BIN)/activate"; \
 		"$(PADDLE_VENV_PYTHON)" scripts/install_paddleocr_onnx_models.py --paddlex "$(abspath $(PADDLEX))" --skip-smoke-test; \
 	fi

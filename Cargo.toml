@@ -9,11 +9,11 @@ members = [
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/orange-juzipi/SnapText"
-rust-version = "1.98"
+rust-version = "1.100.1"
 
 [workspace.dependencies]
-async-stream = "0.3"
-futures-util = "0.3"
+async-stream = "0.3.6"
+futures-util = "0.3.34"
 async-trait = "0.1.92"
 base64 = "0.23.1"
 directories = "6.0.0"
@@ -21,27 +21,27 @@ ed25519-dalek = "3.0.0"
 getrandom = "0.4.3"
 hex = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
-reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls", "stream"] }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.154"
 serde_yaml = "0.9.34"
-sha2 = "0.11.0"
+sha2 = "0.11.3"
 ort = "2.0.0-rc.15"
-tauri = { version = "2.11.5", features = ["macos-private-api", "tray-icon"] }
-tauri-plugin-global-shortcut = "2.3.2"
-thiserror = "2.0.20"
-tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tauri = { version = "2.13.0", features = ["macos-private-api", "tray-icon"] }
+tauri-plugin-global-shortcut = "2.4.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-url = { version = "2.5.8", features = ["serde"] }
-uuid = { version = "1.26.0", features = ["v4"] }
-xcap = "0.9.8"
+url = { version = "2.5.9", features = ["serde"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+xcap = "0.9.11"
 ndarray = "0.17.2"
-windows = "0.62.2"
+windows = "0.101.0"
 core-foundation = "0.10.1"
 core-foundation-sys = "0.8.7"
-objc2 = "0.6.4"
+objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-avf-audio = "0.3.2"
 objc2-av-foundation = { version = "0.3.2", default-features = false }

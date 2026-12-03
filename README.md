@@ -24,7 +24,7 @@ Windows 和 Linux 在松开截图选区时上传所选区域。导入或粘贴�
 
 ## 从源码运行
 
-安装 Rust 1.98 或更高版本、Python 3、Bun、Make 和 [Tauri 系统依赖](https://v2.tauri.app/start/prerequisites/)，然后在仓库根目录运行：
+安装 Rust 1.100.1 或更高版本、Python 3、Bun、Make 和 [Tauri 系统依赖](https://v2.tauri.app/start/prerequisites/)，然后在仓库根目录运行：
 
 ```sh
 make init

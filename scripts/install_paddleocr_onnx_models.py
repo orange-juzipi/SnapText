@@ -68,6 +68,7 @@ def check(condition: bool, message: str) -> None:
 
 
 def run(cmd: list[str], cwd: Path = ROOT, dry_run: bool = False) -> None:
+    """显示转换命令，实际执行时为缺少工具的情况提供安装指引。"""
     print(f"$ {' '.join(cmd)}", flush=True)
     if dry_run:
         return
@@ -78,7 +79,7 @@ def run(cmd: list[str], cwd: Path = ROOT, dry_run: bool = False) -> None:
             f"Required command not found: {cmd[0]}. "
             "Create the PaddleOCR conversion environment first, for example: "
             "python3.12 -m venv .venv-paddle && source .venv-paddle/bin/activate && "
-            "python -m pip install paddlepaddle paddleocr paddlex && paddlex --install paddle2onnx"
+            "python -m pip install -r scripts/requirements-ocr.txt"
         ) from err
     if result.returncode != 0:
         raise SystemExit(result.returncode)

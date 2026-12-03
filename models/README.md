@@ -34,8 +34,7 @@ make install-onnx
 python3.12 -m venv .venv-paddle
 source .venv-paddle/bin/activate
 python -m pip install --upgrade pip
-python -m pip install paddlepaddle paddleocr paddlex
-paddlex --install paddle2onnx
+python -m pip install -r scripts/requirements-ocr.txt
 python3 scripts/install_paddleocr_onnx_models.py --tier tiny --skip-smoke-test
 ```
 

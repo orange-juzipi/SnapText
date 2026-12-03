@@ -6,7 +6,7 @@
 
 SnapText 是 Rust workspace、Tauri 2 和 React/Vite 应用。开始前请安装：
 
-- Rust toolchain 1.98 或更高版本
+- Rust toolchain 1.100.1 或更高版本
 - Python 3
 - Bun
 
