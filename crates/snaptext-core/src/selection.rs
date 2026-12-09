@@ -247,12 +247,11 @@ mod macos {
         string::CFString,
     };
     use core_foundation_sys::{
-        base::{CFRelease, CFTypeRef},
+        base::{CFRange, CFRelease, CFTypeID, CFTypeRef},
         dictionary::CFDictionaryRef,
         string::CFStringRef,
     };
-    use objc2::rc::Retained;
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSWorkspace};
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSRunningApplication, NSWorkspace};
     use objc2_foundation::NSString;
 
     use super::{SelectionEvent, looks_like_garbled_selection, selection_event_from_text};
@@ -271,6 +270,8 @@ mod macos {
     const K_AX_ERROR_SUCCESS: AXError = 0;
     const K_AX_ERROR_NO_VALUE: AXError = -25212;
     const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: AXError = -25205;
+    const K_AX_VALUE_TYPE_CF_RANGE: u32 = 4;
+    const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 0.15;
     const K_CG_EVENT_SOURCE_STATE_PRIVATE: CGEventSourceStateID = -1;
     const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: CGEventSourceStateID = 1;
     const K_CG_HID_EVENT_TAP: CGEventTapLocation = 0;
@@ -282,23 +283,42 @@ mod macos {
         | K_CG_EVENT_FLAG_MASK_CONTROL
         | K_CG_EVENT_FLAG_MASK_ALTERNATE
         | K_CG_EVENT_FLAG_MASK_COMMAND;
-    const CLIPBOARD_COPY_SETTLE_MS: u64 = 80;
-    const CLIPBOARD_COPY_ATTEMPTS: usize = 6;
-    const CLIPBOARD_COPY_ROUNDS: usize = 3;
+    const CLIPBOARD_COPY_POLL_MS: u64 = 20;
+    const CLIPBOARD_COPY_POLL_COUNT: usize = 15;
     const HOTKEY_MODIFIER_RELEASE_SETTLE_MS: u64 = 40;
     const HOTKEY_MODIFIER_RELEASE_ATTEMPTS: usize = 30;
     const AX_TRUSTED_CHECK_OPTION_PROMPT: &str = "AXTrustedCheckOptionPrompt";
     const KEY_CODE_C: CGKeyCode = 8;
 
+    enum AccessibilitySelection {
+        /// 聚焦控件明确报告选区为空，只有插入光标。
+        Empty,
+        /// 辅助功能返回的可用文本，供剪贴板未读到文本时使用。
+        Text(SelectionEvent),
+        /// 聚焦控件没有提供可用的选区信息。
+        Unavailable,
+    }
+
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
         fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> Boolean;
-        fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+        /// 为指定进程创建辅助功能对象。
+        fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+        /// 限制单个辅助功能对象的查询等待时间。
+        fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, seconds: f32) -> AXError;
         fn AXUIElementCopyAttributeValue(
             element: AXUIElementRef,
             attribute: CFStringRef,
             value: *mut CFTypeRef,
         ) -> AXError;
+        /// 返回系统辅助功能属性值的 Core Foundation 类型标识。
+        fn AXValueGetTypeID() -> CFTypeID;
+        /// 将包装在辅助功能属性值中的结构体写入输出指针。
+        fn AXValueGetValue(
+            value: CFTypeRef,
+            value_type: u32,
+            output: *mut core::ffi::c_void,
+        ) -> Boolean;
         fn CGEventSourceCreate(state_id: CGEventSourceStateID) -> CGEventSourceRef;
         fn CGEventCreateKeyboardEvent(
             source: CGEventSourceRef,
@@ -310,23 +330,39 @@ mod macos {
         fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
     }
 
+    /// 先识别空选区，再从仍处于前台的应用提取选中文本。
     pub fn current_selection() -> Result<Option<SelectionEvent>> {
         ensure_accessibility_permission(false)?;
-        let app_bundle_id = frontmost_bundle_identifier();
+        let Some(application) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
+            return Ok(None);
+        };
+        let app_bundle_id = application
+            .bundleIdentifier()
+            .map(|identifier| identifier.to_string());
+        let accessibility_selection =
+            current_accessibility_selection(application.processIdentifier(), app_bundle_id.clone());
 
-        if let Some(event) = current_clipboard_selection(app_bundle_id.clone())? {
+        selection_with_clipboard_fallback(accessibility_selection, || {
+            current_clipboard_selection(&application, app_bundle_id)
+        })
+    }
+
+    /// 已确认空选区时跳过复制，其余情况优先采用剪贴板文本。
+    fn selection_with_clipboard_fallback(
+        accessibility_selection: Result<AccessibilitySelection>,
+        read_clipboard_selection: impl FnOnce() -> Result<Option<SelectionEvent>>,
+    ) -> Result<Option<SelectionEvent>> {
+        if matches!(accessibility_selection, Ok(AccessibilitySelection::Empty)) {
+            return Ok(None);
+        }
+        if let Some(event) = read_clipboard_selection()? {
             return Ok(Some(event));
         }
 
-        if let Some(event) = current_accessibility_selection(app_bundle_id)? {
-            if looks_like_garbled_selection(&event.text) {
-                tracing::warn!("macOS Accessibility selected text looked garbled");
-                return Ok(None);
-            }
-            return Ok(Some(event));
+        match accessibility_selection? {
+            AccessibilitySelection::Text(event) => Ok(Some(event)),
+            AccessibilitySelection::Empty | AccessibilitySelection::Unavailable => Ok(None),
         }
-
-        Ok(None)
     }
 
     pub fn selection_permission_status() -> &'static str {
@@ -357,59 +393,90 @@ mod macos {
         ))
     }
 
+    /// 读取聚焦控件的选区，并区分明确的空选区与 API 未提供文本。
     fn current_accessibility_selection(
+        app_pid: i32,
         app_bundle_id: Option<String>,
-    ) -> Result<Option<SelectionEvent>> {
-        let system = unsafe { AXUIElementCreateSystemWide() };
-        if system.is_null() {
+    ) -> Result<AccessibilitySelection> {
+        let application = unsafe { AXUIElementCreateApplication(app_pid) };
+        if application.is_null() {
             return Err(Error::Selection(
-                "failed to create macOS accessibility system object".to_owned(),
+                "failed to create macOS accessibility application object".to_owned(),
             ));
         }
+        let application = unsafe { CFType::wrap_under_create_rule(application) };
 
-        let focused = copy_attribute_value(system, "AXFocusedUIElement")?;
-        let Some(focused) = focused else {
-            return Ok(None);
+        let Some(focused) = copy_attribute_value(application.as_CFTypeRef(), "AXFocusedUIElement")?
+        else {
+            return Ok(AccessibilitySelection::Unavailable);
+        };
+        let focused_element = focused.as_CFTypeRef();
+        let Some(selected_text) = copy_attribute_value(focused_element, "AXSelectedText")?
+            .and_then(CFType::downcast_into::<CFString>)
+        else {
+            return Ok(AccessibilitySelection::Unavailable);
         };
 
-        let focused_element = focused.as_CFTypeRef() as AXUIElementRef;
-        let selected_text = copy_attribute_value(focused_element, "AXSelectedText")?;
-        let Some(selected_text) = selected_text else {
-            return Ok(None);
+        if selected_text.char_len() == 0 {
+            let selected_range = copy_attribute_value(focused_element, "AXSelectedTextRange")?;
+            return Ok(match selected_range {
+                Some(range) if is_collapsed_selection_range(&range) => {
+                    AccessibilitySelection::Empty
+                }
+                _ => AccessibilitySelection::Unavailable,
+            });
+        }
+
+        let Some(event) = selection_event_from_text(selected_text.to_string(), app_bundle_id)
+        else {
+            return Ok(AccessibilitySelection::Unavailable);
         };
-
-        let selected_text = selected_text
-            .downcast::<CFString>()
-            .map(|value| value.to_string())
-            .unwrap_or_default();
-
-        // Keep macOS Accessibility output consistent with Linux and Windows
-        // selection readers before the text enters the translation pipeline.
-        Ok(selection_event_from_text(selected_text, app_bundle_id))
+        if looks_like_garbled_selection(&event.text) {
+            tracing::debug!("macOS Accessibility selected text looked garbled");
+            return Ok(AccessibilitySelection::Unavailable);
+        }
+        Ok(AccessibilitySelection::Text(event))
     }
 
+    /// 验证属性值确实表示文档内长度为零的光标位置。
+    fn is_collapsed_selection_range(value: &CFType) -> bool {
+        if value.type_of() != unsafe { AXValueGetTypeID() } {
+            return false;
+        }
+        let mut range = CFRange {
+            location: 0,
+            length: 0,
+        };
+        let decoded = unsafe {
+            AXValueGetValue(
+                value.as_CFTypeRef(),
+                K_AX_VALUE_TYPE_CF_RANGE,
+                (&raw mut range).cast(),
+            )
+        };
+        decoded != 0 && range.location >= 0 && range.length == 0
+    }
+
+    /// 复制一次选区，等待更新后恢复剪贴板的纯文本内容。
     fn current_clipboard_selection(
+        application: &NSRunningApplication,
         app_bundle_id: Option<String>,
     ) -> Result<Option<SelectionEvent>> {
-        let previous_clipboard = read_clipboard_text().ok();
-        let marker = format!("__SNAPTEXT_SELECTION_MARKER_{}__", uuid::Uuid::new_v4());
-        write_clipboard_text(&marker)?;
-        if !copy_frontmost_selection_to_clipboard(&marker)? {
-            if let Some(previous) = previous_clipboard {
-                restore_clipboard(&previous);
-            }
+        wait_for_hotkey_modifiers_to_release();
+        // 探测选区和等待修饰键期间可能切换应用，复制应发给原应用。
+        if !application.isActive() {
             return Ok(None);
         }
+        let previous_clipboard = read_clipboard_text();
+        let marker = format!("__SNAPTEXT_SELECTION_MARKER_{}__", uuid::Uuid::new_v4());
+        let copied_text = write_clipboard_text(&marker).and_then(|()| {
+            let marker_change_count = clipboard_change_count();
+            copy_frontmost_selection()?;
+            Ok(wait_for_copied_selection(marker_change_count, &marker))
+        });
+        restore_clipboard(&previous_clipboard);
 
-        let selected_text = read_clipboard_text()?;
-
-        if let Some(previous) = previous_clipboard {
-            // Cmd+C is the pragmatic fallback for apps that do not expose AXSelectedText.
-            // Restore the plain-text clipboard so the fallback is less disruptive.
-            restore_clipboard(&previous);
-        }
-
-        let event = selection_event_from_text(selected_text, app_bundle_id);
+        let event = copied_text?.and_then(|text| selection_event_from_text(text, app_bundle_id));
         if event
             .as_ref()
             .is_some_and(|event| looks_like_garbled_selection(&event.text))
@@ -420,43 +487,25 @@ mod macos {
         Ok(event)
     }
 
-    fn copy_frontmost_selection_to_clipboard(marker: &str) -> Result<bool> {
-        for round in 0..CLIPBOARD_COPY_ROUNDS {
-            let marker_change_count = clipboard_change_count();
-            copy_frontmost_selection()?;
-            if wait_for_copied_selection(marker_change_count, marker)? {
-                return Ok(true);
-            }
-
-            // Some hotkey chords, especially Option-based dead keys, can still
-            // be settling when the handler starts. Retry after the key state has
-            // had another short window to return to neutral.
-            if round + 1 < CLIPBOARD_COPY_ROUNDS {
-                thread::sleep(Duration::from_millis(CLIPBOARD_COPY_SETTLE_MS));
-            }
-        }
-
-        Ok(false)
-    }
-
     fn clipboard_change_count() -> isize {
         let pasteboard = NSPasteboard::generalPasteboard();
         pasteboard.changeCount()
     }
 
-    fn wait_for_copied_selection(previous_change_count: isize, marker: &str) -> Result<bool> {
-        for _ in 0..CLIPBOARD_COPY_ATTEMPTS {
-            thread::sleep(Duration::from_millis(CLIPBOARD_COPY_SETTLE_MS));
+    /// 在有限的轮询时间内读取前台应用写入的剪贴板文本。
+    fn wait_for_copied_selection(previous_change_count: isize, marker: &str) -> Option<String> {
+        for _ in 0..CLIPBOARD_COPY_POLL_COUNT {
+            thread::sleep(Duration::from_millis(CLIPBOARD_COPY_POLL_MS));
             if clipboard_change_count() == previous_change_count {
                 continue;
             }
 
-            let text = read_clipboard_text()?;
+            let text = read_clipboard_text();
             if text != marker {
-                return Ok(true);
+                return Some(text);
             }
         }
-        Ok(false)
+        None
     }
 
     fn restore_clipboard(previous: &str) {
@@ -465,11 +514,10 @@ mod macos {
         }
     }
 
+    /// 向前台应用发送只带 Command 修饰键的复制事件。
     fn copy_frontmost_selection() -> Result<()> {
         // Send Cmd+C from the SnapText process instead of delegating through
         // osascript; macOS blocks System Events key injection separately.
-        wait_for_hotkey_modifiers_to_release();
-
         let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) };
         if source.is_null() {
             return Err(Error::Selection(
@@ -502,11 +550,15 @@ mod macos {
         Ok(())
     }
 
+    /// 等待热键修饰键释放，给 Option 死键组合留出一次短暂的稳定时间。
     fn wait_for_hotkey_modifiers_to_release() {
-        for _ in 0..HOTKEY_MODIFIER_RELEASE_ATTEMPTS {
+        for attempt in 0..HOTKEY_MODIFIER_RELEASE_ATTEMPTS {
             let flags =
                 unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
             if flags & ACTIVE_HOTKEY_MODIFIER_MASK == 0 {
+                if attempt > 0 {
+                    thread::sleep(Duration::from_millis(HOTKEY_MODIFIER_RELEASE_SETTLE_MS));
+                }
                 return;
             }
             thread::sleep(Duration::from_millis(HOTKEY_MODIFIER_RELEASE_SETTLE_MS));
@@ -517,12 +569,13 @@ mod macos {
         tracing::debug!("copying selection while a keyboard modifier is still pressed");
     }
 
-    fn read_clipboard_text() -> Result<String> {
+    /// 读取系统剪贴板中的纯文本。
+    fn read_clipboard_text() -> String {
         let pasteboard = NSPasteboard::generalPasteboard();
-        Ok(pasteboard
+        pasteboard
             .stringForType(unsafe { NSPasteboardTypeString })
             .map(|value| value.to_string())
-            .unwrap_or_default())
+            .unwrap_or_default()
     }
 
     fn write_clipboard_text(text: &str) -> Result<()> {
@@ -538,18 +591,19 @@ mod macos {
         }
     }
 
-    fn frontmost_bundle_identifier() -> Option<String> {
-        let workspace = NSWorkspace::sharedWorkspace();
-        let application = workspace.frontmostApplication()?;
-        let bundle_identifier: Option<Retained<NSString>> = application.bundleIdentifier();
-        bundle_identifier.map(|value| value.to_string())
-    }
-
     fn is_accessibility_trusted() -> bool {
         (unsafe { AXIsProcessTrustedWithOptions(ptr::null()) }) != 0
     }
 
+    /// 在指定对象上限时查询属性，接管系统返回的 Core Foundation 对象。
     fn copy_attribute_value(element: AXUIElementRef, attribute: &str) -> Result<Option<CFType>> {
+        let status =
+            unsafe { AXUIElementSetMessagingTimeout(element, AX_MESSAGING_TIMEOUT_SECONDS) };
+        if status != K_AX_ERROR_SUCCESS {
+            return Err(Error::Selection(format!(
+                "failed to set macOS Accessibility timeout with AXError {status}"
+            )));
+        }
         let attribute = CFString::new(attribute);
         let mut value: CFTypeRef = ptr::null_mut();
         let status = unsafe {
@@ -571,16 +625,76 @@ mod macos {
         }
     }
 
-    #[allow(dead_code)]
-    fn release_ax_element(element: AXUIElementRef) {
-        if !element.is_null() {
-            unsafe { CFRelease(element.cast()) };
-        }
-    }
-
     fn release_cf_object(object: *const core::ffi::c_void) {
         if !object.is_null() {
             unsafe { CFRelease(object) };
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        unsafe extern "C" {
+            /// 将测试用的范围包装成系统辅助功能属性值。
+            fn AXValueCreate(value_type: u32, value: *const core::ffi::c_void) -> CFTypeRef;
+        }
+
+        /// 已确认空选区时应立即返回，避免触发剪贴板等待。
+        #[test]
+        fn confirmed_empty_selection_skips_clipboard_probe() {
+            let selection =
+                selection_with_clipboard_fallback(Ok(AccessibilitySelection::Empty), || {
+                    panic!("empty selection must not probe the clipboard");
+                });
+
+            assert_eq!(selection.expect("selection result"), None);
+        }
+
+        /// 辅助功能信息不可用时仍能复制选中的文本。
+        #[test]
+        fn unavailable_accessibility_selection_uses_clipboard() {
+            let copied = selection_event_from_text("选中的文本", None);
+            let selection =
+                selection_with_clipboard_fallback(Ok(AccessibilitySelection::Unavailable), || {
+                    Ok(copied.clone())
+                });
+
+            assert_eq!(selection.expect("selection result"), copied);
+        }
+
+        /// 提取到剪贴板文本时沿用原有优先级，复制无内容时使用辅助功能文本。
+        #[test]
+        fn clipboard_text_has_priority_over_accessibility_text() {
+            let native = selection_event_from_text("native text", None).expect("native selection");
+            let copied = selection_event_from_text("copied text", None);
+            let selection = selection_with_clipboard_fallback(
+                Ok(AccessibilitySelection::Text(native.clone())),
+                || Ok(copied.clone()),
+            );
+            assert_eq!(selection.expect("clipboard result"), copied);
+
+            let selection = selection_with_clipboard_fallback(
+                Ok(AccessibilitySelection::Text(native.clone())),
+                || Ok(None),
+            );
+            assert_eq!(selection.expect("accessibility result"), Some(native));
+        }
+
+        /// 只有有效的零长度范围能确认选区为空。
+        #[test]
+        fn collapsed_selection_range_requires_a_valid_caret() {
+            for (location, length, expected) in [(0, 0, true), (2, 4, false), (-1, 0, false)] {
+                let range = CFRange { location, length };
+                let value =
+                    unsafe { AXValueCreate(K_AX_VALUE_TYPE_CF_RANGE, (&raw const range).cast()) };
+                assert!(!value.is_null());
+                let value = unsafe { CFType::wrap_under_create_rule(value) };
+                assert_eq!(is_collapsed_selection_range(&value), expected);
+            }
+            assert!(!is_collapsed_selection_range(
+                &CFString::new("").as_CFType()
+            ));
         }
     }
 }
