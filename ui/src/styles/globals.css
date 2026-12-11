@@ -31,6 +31,7 @@
 }
 
 :root[data-theme="dark"] {
+  --deepl-logo-filter: grayscale(1) invert(1);
   --color-background: #20221f;
   --color-foreground: #f1f0e7;
   --color-card: #292b26;
@@ -60,6 +61,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    --deepl-logo-filter: grayscale(1) invert(1);
     --color-background: #20221f;
     --color-foreground: #f1f0e7;
     --color-card: #292b26;
@@ -596,42 +598,33 @@ textarea {
   text-transform: uppercase;
 }
 
+/* 统一图标栏的宽度，让品牌标志直接显示在服务行上。 */
 .settings-provider-logo {
   display: inline-grid;
-  width: 2.25rem;
-  height: 2.25rem;
+  width: 40px;
+  height: 40px;
   flex: 0 0 auto;
   place-items: center;
-  border: 1px solid var(--color-border);
-  border-radius: 0.6rem;
-  background: var(--color-control);
-  color: var(--color-foreground);
-  font-size: 0.72rem;
-  font-weight: 850;
-  line-height: 1;
+  color: var(--color-muted-foreground);
 }
 
-.settings-provider-logo img {
+.settings-provider-logo img,
+.settings-provider-logo svg {
   display: block;
-  width: 1.45rem;
-  height: 1.45rem;
+  width: 32px;
+  height: 32px;
   object-fit: contain;
 }
 
-.settings-provider-logo-snaptext_cloud {
-  background: color-mix(in srgb, var(--color-primary) 14%, var(--color-control));
-  color: var(--color-primary);
+/* 应用图标自带留白，略微放大可以看清纸页上的扫描箭头。 */
+.settings-provider-logo-snaptext_cloud img {
+  width: 36px;
+  height: 36px;
 }
 
-.settings-provider-logo-deepl {
-  background: color-mix(in srgb, #006494 14%, var(--color-control));
-  color: #006494;
-}
-
-.settings-provider-logo-google,
-.settings-provider-logo-google_web {
-  background: color-mix(in srgb, #34a853 14%, var(--color-control));
-  color: #16833a;
+/* 深色主题使用反白的 DeepL 标志，确保气泡轮廓清晰。 */
+.settings-provider-logo-deepl img {
+  filter: var(--deepl-logo-filter, none);
 }
 
 .settings-provider-dialog {
@@ -2932,12 +2925,6 @@ textarea:focus {
 .settings-provider-summary {
   gap: 12px;
   padding: 12px;
-}
-
-.settings-provider-logo {
-  width: 40px;
-  height: 40px;
-  border-radius: var(--radius-control);
 }
 
 .settings-provider-summary-copy strong {
