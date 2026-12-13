@@ -208,6 +208,7 @@ export function WorkspacePage() {
   const sourceStats = recognizedLines
     ? labels.ocrDetectedSummary.replace("{lines}", String(recognizedLines)).replace("{characters}", String(sourceCharacterCount))
     : labels.characterCount.replace("{count}", String(sourceCharacterCount));
+  const reviewHint = workspace.snapshot.requiresReview ? labels.ocrNeedsReview : isOcrTextEdited ? labels.ocrTextEdited : "";
   // 已完成的结果使用实际返回的语言，正在输入时显示下一次翻译的目标。
   const resultLanguage = hasTranslationText && workspace.snapshot.sourceText === workspace.textInput
     ? workspace.snapshot.targetLang
@@ -704,7 +705,7 @@ export function WorkspacePage() {
     }
   }
 
-  /** 从工作台标题栏启动原生截图选区。 */
+  /** 从工作台工具栏启动原生截图选区。 */
   async function handleStartOverlay() {
     try {
       await startScreenshotOverlay();
@@ -718,14 +719,14 @@ export function WorkspacePage() {
     }
   }
 
-  /** 复制当前译文，并在完成后提供桌面提示。 */
-  async function handleCopyResult() {
-    if (!workspace.snapshot.result.trim()) {
+  /** 按当前栏的显示内容复制，保留用户输入的缩进与换行。 */
+  async function handleCopyText(text: string) {
+    if (!text.trim()) {
       workspace.showError(labels.noResultToCopy);
       return;
     }
     try {
-      await copyText(workspace.snapshot.result);
+      await copyText(text);
       workspace.setStatus(labels.resultCopied);
       workspace.showToast(labels.resultCopied, undefined, "success");
     } catch (error) {
@@ -733,13 +734,13 @@ export function WorkspacePage() {
     }
   }
 
-  /** 清除当前输入并停止关联的语音操作。 */
-  function handleClearSourceText() {
+  /** 清空原文和译文并停止关联的语音操作。 */
+  function handleClearWorkspaceText() {
     stopSpeech();
     setActiveSpeechKey(null);
     void stopVoiceInput(false);
     workspace.clearTextPanels();
-    workspace.setStatus(labels.sourceTextCleared);
+    workspace.setStatus(labels.workspaceTextCleared);
   }
 
   /** 交换两栏内容及对应语言，保留已完成的结果。 */
@@ -1012,7 +1013,16 @@ export function WorkspacePage() {
       onPaste={handleImagePaste}
     >
       <header className="desk-heading">
-        <h1 className="page-title" id="workspace-title">{labels.workspaceTitle}</h1>
+        <h1 className="sr-only" id="workspace-title">{labels.workspaceTitle}</h1>
+        <div className="desk-service">
+          <button type="button" className="service-picker" disabled={!configQuery.data} onClick={handleConfigureProvider} aria-label={`${labels.configureProvider}: ${providerName}`} title={providerName}>
+            <Cloud size={15} aria-hidden="true" /><span>{providerName}</span><ChevronDown size={12} aria-hidden="true" />
+          </button>
+          <label className="desk-auto">
+            <span>{labels.autoTranslate}</span>
+            <Switch aria-label={labels.autoTranslate} checked={autoTranslateEnabled} disabled={!configQuery.data || updateConfigMutation.isPending} onCheckedChange={changeAutoTranslate} />
+          </label>
+        </div>
         <div className="desk-heading-actions">
           <ImagePickerButton labels={labels} busy={imageProcessing} onFile={loadImageFile} />
           <Button className="capture-action" variant="primary" onClick={handleStartOverlay}>
@@ -1041,13 +1051,8 @@ export function WorkspacePage() {
           <header className="pane-heading">
             <div className="pane-title-group">
               <h2 id="source-title">{labels.sourceText}</h2>
-              {recognizedLines > 0 && lowConfidenceLines.length > 0 && (
-                <button
-                  className="review-action" type="button" aria-haspopup="dialog" aria-expanded={ocrReviewOpen}
-                  title={labels.ocrConfidenceReview} onClick={openOcrReview}
-                >
-                  <Crosshair size={13} aria-hidden="true" />{labels.reviewLines.replace("{count}", String(lowConfidenceLines.length))}
-                </button>
+              {hasSourceText && !workspace.ocrLoading && (
+                <span className="source-stats" title={sourceStats}>{sourceStats}</span>
               )}
             </div>
             <LanguageCombobox
@@ -1056,6 +1061,7 @@ export function WorkspacePage() {
               includeAuto
               labels={labels}
               resolvedLanguage={detectedSourceLang}
+              resolvedLabelFormat={labels.autoDetectedLanguage}
               uiLanguage={configQuery.data?.ui.language}
               value={workspace.sourceLang}
               onChange={workspace.setSourceLang}
@@ -1088,6 +1094,20 @@ export function WorkspacePage() {
               </div>
             ) : null}
           </div>
+          {/* 校对提示靠近手动翻译入口，不挤占语言选择器或改变两栏正文的起点。 */}
+          {hasSourceText && !workspace.ocrLoading && (lowConfidenceLines.length > 0 || reviewHint) && (
+            <div className="ocr-review">
+              {lowConfidenceLines.length > 0 && (
+                <button
+                  className="review-action" type="button" aria-haspopup="dialog" aria-expanded={ocrReviewOpen}
+                  title={labels.ocrConfidenceReview} onClick={openOcrReview}
+                >
+                  <Crosshair size={13} aria-hidden="true" />{labels.reviewLines.replace("{count}", String(lowConfidenceLines.length))}
+                </button>
+              )}
+              {reviewHint && <span>{reviewHint}</span>}
+            </div>
+          )}
           <footer className="pane-footer">
             <div className="pane-tools">
               {voiceInputAvailable && (
@@ -1108,7 +1128,7 @@ export function WorkspacePage() {
             </div>
             <div className="pane-tools">
               {hasSourceText && (showTranslateButton ? (
-                <IconTooltipButton disabled={workspace.translating || workspace.ocrLoading} label={labels.clearSourceText} onClick={handleClearSourceText} variant="ghost">
+                <IconTooltipButton disabled={workspace.translating || workspace.ocrLoading} label={labels.clearWorkspaceText} onClick={handleClearWorkspaceText} variant="ghost">
                   <X size={15} />
                 </IconTooltipButton>
               ) : (
@@ -1120,12 +1140,23 @@ export function WorkspacePage() {
                     <DropdownMenuItem disabled={translationUnavailable} onSelect={() => void handleTranslateText()}>
                       <RefreshCw size={14} />{hasTranslationText ? labels.retranslate : labels.translateNow}
                     </DropdownMenuItem>
-                    <DropdownMenuItem disabled={workspace.translating || workspace.ocrLoading} onSelect={handleClearSourceText}>
-                      <X size={14} />{labels.clearSourceText}
+                    <DropdownMenuItem disabled={workspace.translating || workspace.ocrLoading} onSelect={handleClearWorkspaceText}>
+                      <X size={14} />{labels.clearWorkspaceText}
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
               ))}
+              <Button
+                className="copy-action"
+                aria-label={labels.copySource}
+                title={labels.copySource}
+                disabled={!hasSourceText || workspace.ocrLoading}
+                size={showTranslateButton ? "icon" : "sm"}
+                variant="ghost"
+                onClick={() => void handleCopyText(workspace.textInput)}
+              >
+                <Copy size={14} aria-hidden="true" />{!showTranslateButton && labels.copySource}
+              </Button>
               {showTranslateButton && (
                 <Button className="translate-action" size="sm" variant="primary" disabled={translationUnavailable} onClick={() => void handleTranslateText()}>
                   {labels.translateNow}<CornerDownLeft size={13} aria-hidden="true" />
@@ -1224,29 +1255,12 @@ export function WorkspacePage() {
                 <Pin size={15} />
               </IconTooltipButton>
             </div>
-            <Button className="copy-action" disabled={!hasTranslationText || workspace.translating} size="sm" variant="ghost" onClick={handleCopyResult}>
-              <Copy size={14} />{labels.copyTranslation}
+            <Button className="copy-action" disabled={!hasTranslationText || workspace.translating} size="sm" variant="ghost" onClick={() => void handleCopyText(workspace.snapshot.result)}>
+              <Copy size={14} aria-hidden="true" />{labels.copyTranslation}
             </Button>
           </footer>
         </section>
       </div>
-      <footer className="desk-status">
-        <div className="desk-service">
-          <button type="button" className="service-picker" disabled={!configQuery.data} onClick={handleConfigureProvider} aria-label={`${labels.configureProvider}: ${providerName}`} title={providerName}>
-            <Cloud size={15} aria-hidden="true" /><span>{providerName}</span><ChevronDown size={12} aria-hidden="true" />
-          </button>
-          {hasSourceText && !workspace.ocrLoading && (
-            <span className="source-stats">
-              {sourceStats}
-              {workspace.snapshot.requiresReview ? ` · ${labels.ocrNeedsReview}` : isOcrTextEdited ? ` · ${labels.ocrTextEdited}` : ""}
-            </span>
-          )}
-        </div>
-        <label className="desk-auto">
-          <span>{labels.autoTranslate}</span>
-          <Switch aria-label={labels.autoTranslate} checked={autoTranslateEnabled} disabled={!configQuery.data || updateConfigMutation.isPending} onCheckedChange={changeAutoTranslate} />
-        </label>
-      </footer>
     </section>
     {imageInput ? (
       <Dialog open={imageViewerOpen} onOpenChange={setImageViewerOpen}>

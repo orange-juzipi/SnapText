@@ -29,11 +29,12 @@ export function sourceLabel(source: string, labels: Labels) {
   }
 }
 
-export function targetLangLabel(targetLang: string, labels: Labels) {
+/** 固钉窗口和历史记录按界面语言展示目标语种，保留自动识别提示。 */
+export function targetLangLabel(targetLang: string, labels: Labels, uiLanguage?: string) {
   const value = targetLang.trim();
   if (!value) return labels.noTarget;
   if (value === "auto") return labels.autoDetectLanguage;
-  return languageDisplayName(value);
+  return languageDisplayName(value, uiLanguage);
 }
 
 export function resultMetadataLabel(source: string, targetLang: string, labels: Labels) {

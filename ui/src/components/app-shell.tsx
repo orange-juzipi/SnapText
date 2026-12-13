@@ -1,7 +1,7 @@
 import * as Popover from "@radix-ui/react-popover";
 import { Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { History, Keyboard, PanelsTopLeft, ScanText, Settings2 } from "lucide-react";
+import { ChevronRight, History, Keyboard, PanelsTopLeft, ScanText, Settings2 } from "lucide-react";
 import { useCallback, useEffect, useRef } from "react";
 import { useConfigQuery, useUpdateConfigMutation } from "@/lib/queries";
 import { labelsForLanguage } from "@/lib/labels";
@@ -272,6 +272,11 @@ export function AppShell() {
                       <ShortcutRow label={labels.sourceScreenshot} shortcut={configQuery.data.hotkeys.screenshot} />
                       <ShortcutRow label={labels.sourceSelection} shortcut={configQuery.data.hotkeys.selection} />
                     </dl>
+                    <Popover.Close asChild>
+                      <button className="shortcut-edit" type="button" onClick={() => void navigate({ to: "/settings", hash: "hotkeys" })}>
+                        {labels.editHotkeys}<ChevronRight size={14} aria-hidden="true" />
+                      </button>
+                    </Popover.Close>
                   </Popover.Content>
                 </Popover.Portal>
               </Popover.Root>

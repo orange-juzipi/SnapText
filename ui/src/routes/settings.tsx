@@ -1,3 +1,5 @@
+import * as Tabs from "@radix-ui/react-tabs";
+import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { desktopPlatform, type DesktopPlatform } from "@/lib/tauri";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -19,17 +21,16 @@ import type { AppConfig, HotkeyConfig } from "@/lib/types";
 import { useWorkspaceState } from "@/app/workspace-state";
 import { openSystemSettings } from "@/lib/api";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Field, FieldHint, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Checkbox } from "@/components/ui/checkbox";
 import { SpeechSettingsFields } from "@/components/speech-settings";
-import { ProviderDialog, ProviderSummary } from "@/components/provider-settings";
-import { mergeProviderConfig, sanitizeProviderConfig, visibleProvider } from "@/lib/translation-provider";
+import { ProviderEditor } from "@/components/provider-settings";
+import { mergeProviderConfig, sanitizeProviderConfig } from "@/lib/translation-provider";
 
-type SettingsTab = "interface" | "hotkeys" | "speech" | "provider" | "diagnostics";
 type QueuedSave = {
   /** Complete settings snapshot awaiting persistence. */
   draft: AppConfig;
@@ -48,24 +49,30 @@ export function SettingsPage() {
   const updateConfig = useUpdateConfigMutation();
   const workspace = useWorkspaceState();
   const [draft, setDraft] = useState<AppConfig | null>(null);
-  const [activeTab, setActiveTab] = useState<SettingsTab>("interface");
-  const [providerDialogOpen, setProviderDialogOpen] = useState(false);
+  const navigate = useNavigate();
+  const requestedTab = useRouterState({ select: (state) => state.location.hash });
   const [providerSaveError, setProviderSaveError] = useState("");
+  const [savingProvider, setSavingProvider] = useState(false);
   const userEditedRef = useRef(false);
   const saveQueueRef = useRef<Promise<boolean>>(Promise.resolve(true));
   const lastQueuedVersionRef = useRef(0);
   const latestDraftRef = useRef<QueuedSave | null>(null);
   const flushSaveRef = useRef<() => void>(() => {});
   const editVersionRef = useRef(0);
-  const scrollPanelRef = useRef<HTMLDivElement | null>(null);
-  const sectionRefs = useRef<Partial<Record<SettingsTab, HTMLElement | null>>>({});
-  const programmaticScrollRef = useRef<SettingsTab | null>(null);
-  const programmaticScrollTimerRef = useRef<number | null>(null);
   const speechEnabled = draft?.speech.enabled ?? false;
   const showMacOsDiagnostics = desktopPlatform() === "macos";
   const labels = labelsForLanguage(
     draft?.ui.language ?? configQuery.data?.ui.language,
   );
+  // 侧栏快捷入口与页内标签使用同一地址，即使已在设置页也能直接切换。
+  const tabs = [
+    { value: "interface", icon: MonitorCog, label: labels.settingsInterface },
+    { value: "hotkeys", icon: Keyboard, label: labels.settingsHotkeys },
+    { value: "provider", icon: ServerCog, label: labels.provider },
+    { value: "speech", icon: Volume2, label: labels.speech },
+    ...(showMacOsDiagnostics ? [{ value: "diagnostics", icon: Stethoscope, label: labels.diagnostics }] : []),
+  ];
+  const activeTab = tabs.some((tab) => tab.value === requestedTab) ? requestedTab : "interface";
   latestDraftRef.current = draft ? { draft, version: editVersionRef.current } : null;
   // Keep unmount cleanup current without making it run for every draft change.
   flushSaveRef.current = () => {
@@ -74,9 +81,10 @@ export function SettingsPage() {
   };
 
   useEffect(() => {
-    if (!configQuery.data || userEditedRef.current) return;
+    // 服务提交使用乐观缓存，只有原生确认后才允许它进入普通设置草稿。
+    if (!configQuery.data || userEditedRef.current || savingProvider) return;
     setDraft(ensureSpeechDefaults(configQuery.data));
-  }, [configQuery.data]);
+  }, [configQuery.data, savingProvider]);
 
   useEffect(() => {
     if (!draft || !configQuery.data || !userEditedRef.current) return;
@@ -87,30 +95,8 @@ export function SettingsPage() {
   // A failed optimistic save rolls the cache back; only a new draft should schedule another write.
   }, [draft]);
 
-  /** Flushes a pending debounce and releases the navigation lock when leaving settings. */
-  useEffect(() => {
-    return () => {
-      flushSaveRef.current();
-      if (programmaticScrollTimerRef.current !== null) {
-        window.clearTimeout(programmaticScrollTimerRef.current);
-      }
-    };
-  }, []);
-
-  /** Keeps the active settings tab in sync when a narrow layout scrolls the document instead of the inner panel. */
-  useEffect(() => {
-    const handleWindowScroll = () => handleSettingsScroll();
-    window.addEventListener("scroll", handleWindowScroll, true);
-    return () => window.removeEventListener("scroll", handleWindowScroll, true);
-  }, []);
-
-  const providerConfig = useMemo(
-    () => visibleProvider(draft?.translator.provider),
-    [draft],
-  );
-  const sectionOrder: SettingsTab[] = showMacOsDiagnostics
-    ? ["interface", "hotkeys", "provider", "speech", "diagnostics"]
-    : ["interface", "hotkeys", "provider", "speech"];
+  /** 切换标签保留草稿，真正离开设置页时才补交防抖中的修改。 */
+  useEffect(() => () => flushSaveRef.current(), []);
 
   if (!draft) {
     return (
@@ -147,7 +133,6 @@ export function SettingsPage() {
           lastQueuedVersionRef.current = version - 1;
         }
         const message = error instanceof Error ? error.message : String(error);
-        setProviderSaveError(message);
         workspace.showError(message);
         return false;
       }
@@ -156,17 +141,23 @@ export function SettingsPage() {
     return pendingSave;
   }
 
-  /** Merges provider changes into the current draft and uses the same ordered save queue. */
+  /** 先补交普通偏好，服务修改单独排队；失败的服务不会进入防抖或离页保存。 */
   async function saveProviderConfig(nextDraft: AppConfig) {
-    if (!draft) return;
+    const latest = latestDraftRef.current;
+    if (!latest || savingProvider) return false;
     setProviderSaveError("");
-    const mergedDraft = mergeProviderConfig(latestDraftRef.current?.draft ?? draft, nextDraft);
-    const version = ++editVersionRef.current;
-    userEditedRef.current = true;
-    latestDraftRef.current = { draft: mergedDraft, version };
-    setDraft(mergedDraft);
-    if (await saveConfig(mergedDraft, version)) {
-      setProviderDialogOpen(false);
+    setSavingProvider(true);
+    try {
+      if (userEditedRef.current && !(await saveConfig(latest.draft, latest.version))) return false;
+      const merged = mergeProviderConfig(latest.draft, nextDraft);
+      const saved = await updateConfig.mutateAsync(sanitizeConfig(merged));
+      setDraft(ensureSpeechDefaults(saved));
+      return true;
+    } catch (error) {
+      setProviderSaveError(error instanceof Error ? error.message : String(error));
+      return false;
+    } finally {
+      setSavingProvider(false);
     }
   }
 
@@ -179,444 +170,279 @@ export function SettingsPage() {
     }
   }
 
-  /** Moves the settings scroll container directly to a section without letting intermediate scroll events change the active tab. */
-  function scrollToSettingsSection(tab: SettingsTab) {
-    setActiveTab(tab);
-    const container = scrollPanelRef.current;
-    const target = sectionRefs.current[tab];
-    if (!target) return;
-
-    if (programmaticScrollTimerRef.current !== null) {
-      window.clearTimeout(programmaticScrollTimerRef.current);
-    }
-    programmaticScrollRef.current = tab;
-
-    const scrollRange = container ? container.scrollHeight - container.clientHeight : 0;
-    if (container && scrollRange > 2) {
-      const containerRect = container.getBoundingClientRect();
-      const targetRect = target.getBoundingClientRect();
-      const targetTop = container.scrollTop + targetRect.top - containerRect.top - 12;
-      container.scrollTo({
-        top: Math.min(Math.max(targetTop, 0), scrollRange),
-        behavior: "auto",
-      });
-    } else {
-      // On narrow layouts the settings panel grows with the page, so the document is the scroll owner.
-      target.scrollIntoView({ behavior: "auto", block: "start", inline: "nearest" });
-    }
-
-    // A native scroll event can be dispatched on the next task even for an instant scroll.
-    programmaticScrollTimerRef.current = window.setTimeout(() => {
-      programmaticScrollRef.current = null;
-      programmaticScrollTimerRef.current = null;
-      if (container && container.scrollHeight - container.clientHeight > 2) {
-        handleSettingsScroll();
-      }
-    }, 240);
-  }
-
-  /** Derives the active settings section from the reading line while respecting both nested and document scrolling. */
-  function handleSettingsScroll() {
-    const container = scrollPanelRef.current;
-    if (!container) return;
-    const requestedSection = programmaticScrollRef.current;
-    if (requestedSection) {
-      setActiveTab((current) => (current === requestedSection ? current : requestedSection));
-      return;
-    }
-
-    const containerTop = container.getBoundingClientRect().top;
-    let currentSection = sectionOrder[0];
-    const scrollRange = Math.max(container.scrollHeight - container.clientHeight, 0);
-
-    if (scrollRange > 2 && container.scrollTop >= scrollRange - 2) {
-      // scrollIntoView cannot align a final section to the top when there is no trailing content.
-      currentSection = sectionOrder[sectionOrder.length - 1];
-    } else {
-      const readingLine =
-        scrollRange > 2
-          ? containerTop + Math.min(120, container.clientHeight * 0.35)
-          : Math.max(120, window.innerHeight - 160);
-      for (const section of sectionOrder) {
-        const node = sectionRefs.current[section];
-        if (node && node.getBoundingClientRect().top <= readingLine) {
-          currentSection = section;
-        }
-      }
-    }
-
-    setActiveTab((current) => (current === currentSection ? current : currentSection));
-  }
-
   return (
-    <Card className="settings-card">
-      <CardHeader className="settings-header">
-        <h1 className="page-title">{labels.settings}</h1>
-      </CardHeader>
-      <CardContent className="settings-shell">
-        <nav className="settings-tab-list" aria-label={labels.settings}>
-          <SettingsTabButton
-            active={activeTab === "interface"}
-            icon={<MonitorCog size={16} />}
-            label={labels.settingsInterface}
-            onClick={() => scrollToSettingsSection("interface")}
-          />
-          <SettingsTabButton
-            active={activeTab === "hotkeys"}
-            icon={<Keyboard size={16} />}
-            label={labels.settingsHotkeys}
-            onClick={() => scrollToSettingsSection("hotkeys")}
-          />
-          <SettingsTabButton
-            active={activeTab === "provider"}
-            icon={<ServerCog size={16} />}
-            label={labels.provider}
-            onClick={() => scrollToSettingsSection("provider")}
-          />
-          <SettingsTabButton
-            active={activeTab === "speech"}
-            icon={<Volume2 size={16} />}
-            label={labels.speech}
-            onClick={() => scrollToSettingsSection("speech")}
-          />
-          {showMacOsDiagnostics ? (
-            <SettingsTabButton
-              active={activeTab === "diagnostics"}
-              icon={<Stethoscope size={16} />}
-              label={labels.diagnostics}
-              onClick={() => scrollToSettingsSection("diagnostics")}
-            />
-          ) : null}
-        </nav>
-
-        <div className="settings-tab-panel" ref={scrollPanelRef} onScroll={handleSettingsScroll}>
-          <section
-            className="settings-block"
-            ref={(node) => {
-              sectionRefs.current.interface = node;
-            }}
-          >
-          <div className="settings-section-heading">
-            <h2>{labels.settingsInterface}</h2>
-          </div>
-          <div className="settings-interface-stack">
-            <Field>
-              <FieldLabel>{labels.theme}</FieldLabel>
-              <ThemeChoiceGroup
-                value={draft.ui.theme}
-                labels={labels}
-                onChange={(value) => {
-                  applyDocumentTheme(value);
-                  updateDraft(
-                    setDraft,
-                    userEditedRef,
-                    editVersionRef,
-                    (next) => (next.ui.theme = value),
-                  );
-                }}
-              />
-            </Field>
-            <Field>
-              <FieldLabel>{labels.interfaceLanguage}</FieldLabel>
-              <LanguageChoiceGroup
-                value={draft.ui.language}
-                labels={labels}
-                onChange={(value) =>
-                  updateDraft(
-                    setDraft,
-                    userEditedRef,
-                    editVersionRef,
-                    (next) => (next.ui.language = value),
-                  )
-                }
-              />
-            </Field>
-            <label className="settings-switch-row">
-              <Switch
-                checked={draft.ui.auto_translate}
-                onCheckedChange={(checked) =>
-                  updateDraft(
-                    setDraft,
-                    userEditedRef,
-                    editVersionRef,
-                    (next) => (next.ui.auto_translate = checked),
-                  )
-                }
-              />
-              <span>
-                <strong>{labels.autoTranslate}</strong>
-                <small className="settings-inline-description">{labels.autoTranslateDescription}</small>
-              </span>
-            </label>
-            <Field>
-              <FieldLabel>{labels.resultDock}</FieldLabel>
-              <Select
-                aria-label={labels.resultDock}
-                value={draft.ui.result_panel_dock}
-                onChange={(event) =>
-                  updateDraft(
-                    setDraft,
-                    userEditedRef,
-                    editVersionRef,
-                    (next) => (next.ui.result_panel_dock = event.target.value),
-                  )
-                }
-              >
-                <option value="cursor">{labels.dockCursor}</option>
-                <option value="fixed">{labels.dockFixed}</option>
-              </Select>
-            </Field>
-            <Field>
-              <FieldLabel>{labels.closeBehavior}</FieldLabel>
-              <Select
-                aria-label={labels.closeBehavior}
-                value={normalizeCloseBehavior(draft.ui.close_behavior)}
-                onChange={(event) =>
-                  updateDraft(
-                    setDraft,
-                    userEditedRef,
-                    editVersionRef,
-                    (next) => (next.ui.close_behavior = event.target.value),
-                  )
-                }
-              >
-                <option value="exit">{labels.closeBehaviorExit}</option>
-                <option value="hide">{labels.closeBehaviorHide}</option>
-              </Select>
-              <FieldHint>{labels.closeBehaviorDescription}</FieldHint>
-            </Field>
-          </div>
-          </section>
-
-          <section
-            className="settings-block"
-            ref={(node) => {
-              sectionRefs.current.hotkeys = node;
-            }}
-          >
-          <div className="settings-section-heading">
-            <h2>{labels.settingsHotkeys}</h2>
-          </div>
-          <div className="settings-grid">
-            <HotkeySettingField
+    <Tabs.Root className="settings-card" value={activeTab}
+      onValueChange={(hash) => void navigate({ to: "/settings", hash, replace: true, resetScroll: false })}>
+      <h1 className="sr-only">{labels.settings}</h1>
+      <Tabs.List className="settings-tab-list" aria-label={labels.settings}>
+        {tabs.map(({ value, icon: Icon, label }) => (
+          <Tabs.Trigger className="settings-tab" value={value} key={value} disabled={savingProvider && value !== "provider"}>
+            <Icon size={16} aria-hidden="true" />{label}
+          </Tabs.Trigger>
+        ))}
+      </Tabs.List>
+      <Tabs.Content className="settings-tab-panel" value="interface">
+        <div className="settings-interface-stack">
+          <Field>
+            <FieldLabel>{labels.theme}</FieldLabel>
+            <ThemeChoiceGroup
+              value={draft.ui.theme}
               labels={labels}
-              label={labels.screenshotHotkey}
-              value={draft.hotkeys.screenshot}
-              defaultValue={DEFAULT_HOTKEYS.screenshot}
-              onChange={(value) =>
+              onChange={(value) => {
+                applyDocumentTheme(value);
                 updateDraft(
                   setDraft,
                   userEditedRef,
                   editVersionRef,
-                  (next) => (next.hotkeys.screenshot = value),
-                )
-              }
-            />
-            <HotkeySettingField
-              labels={labels}
-              label={labels.selectionHotkey}
-              value={draft.hotkeys.selection}
-              defaultValue={DEFAULT_HOTKEYS.selection}
-              onChange={(value) =>
-                updateDraft(
-                  setDraft,
-                  userEditedRef,
-                  editVersionRef,
-                  (next) => (next.hotkeys.selection = value),
-                )
-              }
-            />
-          </div>
-          </section>
-
-          <section
-            className="settings-block"
-            ref={(node) => {
-              sectionRefs.current.provider = node;
-            }}
-          >
-          <div className="settings-section-heading">
-            <h2>{labels.provider}</h2>
-          </div>
-          <ProviderSummary
-            labels={labels}
-            provider={providerConfig}
-            onConfigure={() => {
-              setProviderSaveError("");
-              setProviderDialogOpen(true);
-            }}
-          />
-          </section>
-
-          <section
-            className="settings-block"
-            ref={(node) => {
-              sectionRefs.current.speech = node;
-            }}
-          >
-          <div className="settings-section-heading">
-            <h2>{labels.speech}</h2>
-          </div>
-          <div className="settings-grid settings-speech-grid">
-            <label className="settings-switch-row">
-              <Switch
-                checked={speechEnabled}
-                onCheckedChange={(checked) =>
-                  updateDraft(
-                    setDraft,
-                    userEditedRef,
-                    editVersionRef,
-                    (next) => (next.speech.enabled = checked),
-                  )
-                }
-              />
-              {labels.speechEnabled}
-            </label>
-            <SpeechSettingsFields
-              config={draft.speech}
-              onChange={(change) => updateDraft(setDraft, userEditedRef, editVersionRef, (next) => {
-                next.speech = { ...next.speech, ...change };
-              })}
-            />
-            {draft.speech.engine !== "local_openai_compatible" && <Field>
-              <FieldLabel>{labels.speechAccents}</FieldLabel>
-              <div className="settings-checkbox-stack">
-                <label className="settings-checkbox-row">
-                  <Checkbox
-                    checked={draft.speech.english_accents.includes("american")}
-                    disabled={!speechEnabled}
-                    onCheckedChange={(checked) =>
-                      updateDraft(
-                        setDraft,
-                        userEditedRef,
-                        editVersionRef,
-                        (next) => {
-                          next.speech.english_accents = toggleSpeechAccent(
-                            next.speech.english_accents,
-                            "american",
-                            checked === true,
-                          );
-                          next.speech.english_accent = preferredSpeechAccent(
-                            next.speech.english_accents,
-                          );
-                        },
-                      )
-                    }
-                  />
-                  <span>{labels.englishAccentAmerican}</span>
-                </label>
-                <label className="settings-checkbox-row">
-                  <Checkbox
-                    checked={draft.speech.english_accents.includes("british")}
-                    disabled={!speechEnabled}
-                    onCheckedChange={(checked) =>
-                      updateDraft(
-                        setDraft,
-                        userEditedRef,
-                        editVersionRef,
-                        (next) => {
-                          next.speech.english_accents = toggleSpeechAccent(
-                            next.speech.english_accents,
-                            "british",
-                            checked === true,
-                          );
-                          next.speech.english_accent = preferredSpeechAccent(
-                            next.speech.english_accents,
-                          );
-                        },
-                      )
-                    }
-                  />
-                  <span>{labels.englishAccentBritish}</span>
-                </label>
-              </div>
-            </Field>}
-            <SpeechSliderField
-              disabled={!speechEnabled}
-              label={labels.speechRate}
-              max={3}
-              min={0.1}
-              step={0.1}
-              value={draft.speech.rate}
-              formatValue={(value) => `${value.toFixed(1)}x`}
-              onChange={(value) =>
-                updateDraft(
-                  setDraft,
-                  userEditedRef,
-                  editVersionRef,
-                  (next) => (next.speech.rate = value),
-                )
-              }
-            />
-            <SpeechSliderField
-              disabled={!speechEnabled}
-              label={labels.speechVolume}
-              max={1}
-              min={0}
-              step={0.05}
-              value={draft.speech.volume}
-              formatValue={(value) => `${Math.round(value * 100)}%`}
-              onChange={(value) =>
-                updateDraft(
-                  setDraft,
-                  userEditedRef,
-                  editVersionRef,
-                  (next) => (next.speech.volume = value),
-                )
-              }
-            />
-          </div>
-          </section>
-
-          {showMacOsDiagnostics ? (
-            <section
-              className="settings-block settings-diagnostics-block"
-              ref={(node) => {
-                sectionRefs.current.diagnostics = node;
+                  (next) => (next.ui.theme = value),
+                );
               }}
+            />
+          </Field>
+          <Field>
+            <FieldLabel>{labels.interfaceLanguage}</FieldLabel>
+            <LanguageChoiceGroup
+              value={draft.ui.language}
+              labels={labels}
+              onChange={(value) =>
+                updateDraft(
+                  setDraft,
+                  userEditedRef,
+                  editVersionRef,
+                  (next) => (next.ui.language = value),
+                )
+              }
+            />
+          </Field>
+          <label className="settings-switch-row">
+            <Switch
+              checked={draft.ui.auto_translate}
+              onCheckedChange={(checked) =>
+                updateDraft(
+                  setDraft,
+                  userEditedRef,
+                  editVersionRef,
+                  (next) => (next.ui.auto_translate = checked),
+                )
+              }
+            />
+            <span>
+              <strong>{labels.autoTranslate}</strong>
+              <small className="settings-inline-description">{labels.autoTranslateDescription}</small>
+            </span>
+          </label>
+          <Field>
+            <FieldLabel>{labels.resultDock}</FieldLabel>
+            <Select
+              aria-label={labels.resultDock}
+              value={draft.ui.result_panel_dock}
+              onChange={(event) =>
+                updateDraft(
+                  setDraft,
+                  userEditedRef,
+                  editVersionRef,
+                  (next) => (next.ui.result_panel_dock = event.target.value),
+                )
+              }
             >
-              <div className="settings-section-heading">
-                <h2>{labels.diagnostics}</h2>
-              </div>
-              <div className="settings-diagnostics-grid">
-                <DiagnosticCard
-                  icon={<ShieldCheck size={17} />}
-                  label={labels.permissionStatus}
-                >
-                  <PermissionSettingRow
-                    label={labels.diagnosticsScreenRecording}
-                    onOpen={() => void handleOpenSystemSettings("screen_recording")}
-                    openLabel={labels.openSystemSettings}
-                  />
-                  <PermissionSettingRow
-                    label={labels.diagnosticsAccessibility}
-                    onOpen={() => void handleOpenSystemSettings("accessibility")}
-                    openLabel={labels.openSystemSettings}
-                  />
-                  <PermissionSettingRow
-                    label={labels.diagnosticsMicrophone}
-                    onOpen={() => void handleOpenSystemSettings("microphone")}
-                    openLabel={labels.openSystemSettings}
-                  />
-                </DiagnosticCard>
-              </div>
-            </section>
-          ) : null}
+              <option value="cursor">{labels.dockCursor}</option>
+              <option value="fixed">{labels.dockFixed}</option>
+            </Select>
+          </Field>
+          <Field>
+            <FieldLabel>{labels.closeBehavior}</FieldLabel>
+            <Select
+              aria-label={labels.closeBehavior}
+              value={normalizeCloseBehavior(draft.ui.close_behavior)}
+              onChange={(event) =>
+                updateDraft(
+                  setDraft,
+                  userEditedRef,
+                  editVersionRef,
+                  (next) => (next.ui.close_behavior = event.target.value),
+                )
+              }
+            >
+              <option value="exit">{labels.closeBehaviorExit}</option>
+              <option value="hide">{labels.closeBehaviorHide}</option>
+            </Select>
+            <FieldHint>{labels.closeBehaviorDescription}</FieldHint>
+          </Field>
         </div>
-      </CardContent>
-      <ProviderDialog
-        config={draft}
-        error={providerSaveError}
-        labels={labels}
-        open={providerDialogOpen}
-        saving={updateConfig.isPending}
-        onOpenChange={(open) => {
-          setProviderDialogOpen(open);
-          if (!open) setProviderSaveError("");
-        }}
-        onSave={saveProviderConfig}
-      />
-    </Card>
+      </Tabs.Content>
+      <Tabs.Content className="settings-tab-panel" value="hotkeys">
+        <div className="settings-grid">
+          <HotkeySettingField
+            labels={labels}
+            label={labels.screenshotHotkey}
+            value={draft.hotkeys.screenshot}
+            defaultValue={DEFAULT_HOTKEYS.screenshot}
+            onChange={(value) =>
+              updateDraft(
+                setDraft,
+                userEditedRef,
+                editVersionRef,
+                (next) => (next.hotkeys.screenshot = value),
+              )
+            }
+          />
+          <HotkeySettingField
+            labels={labels}
+            label={labels.selectionHotkey}
+            value={draft.hotkeys.selection}
+            defaultValue={DEFAULT_HOTKEYS.selection}
+            onChange={(value) =>
+              updateDraft(
+                setDraft,
+                userEditedRef,
+                editVersionRef,
+                (next) => (next.hotkeys.selection = value),
+              )
+            }
+          />
+        </div>
+      </Tabs.Content>
+      <Tabs.Content className="settings-tab-panel settings-provider-page" value="provider" forceMount hidden={activeTab !== "provider"}>
+        <ProviderEditor config={draft} error={providerSaveError} labels={labels}
+          saving={savingProvider} onSave={saveProviderConfig} onResetError={() => setProviderSaveError("")} />
+      </Tabs.Content>
+      <Tabs.Content className="settings-tab-panel" value="speech">
+        <div className="settings-grid settings-speech-grid">
+          <label className="settings-switch-row">
+            <Switch
+              checked={speechEnabled}
+              onCheckedChange={(checked) =>
+                updateDraft(
+                  setDraft,
+                  userEditedRef,
+                  editVersionRef,
+                  (next) => (next.speech.enabled = checked),
+                )
+              }
+            />
+            {labels.speechEnabled}
+          </label>
+          <SpeechSettingsFields
+            config={draft.speech}
+            labels={labels}
+            onChange={(change) => updateDraft(setDraft, userEditedRef, editVersionRef, (next) => {
+              next.speech = { ...next.speech, ...change };
+            })}
+          />
+          {draft.speech.engine !== "local_openai_compatible" && <Field>
+            <FieldLabel>{labels.speechAccents}</FieldLabel>
+            <div className="settings-checkbox-stack">
+              <label className="settings-checkbox-row">
+                <Checkbox
+                  checked={draft.speech.english_accents.includes("american")}
+                  disabled={!speechEnabled}
+                  onCheckedChange={(checked) =>
+                    updateDraft(
+                      setDraft,
+                      userEditedRef,
+                      editVersionRef,
+                      (next) => {
+                        next.speech.english_accents = toggleSpeechAccent(
+                          next.speech.english_accents,
+                          "american",
+                          checked === true,
+                        );
+                        next.speech.english_accent = preferredSpeechAccent(
+                          next.speech.english_accents,
+                        );
+                      },
+                    )
+                  }
+                />
+                <span>{labels.englishAccentAmerican}</span>
+              </label>
+              <label className="settings-checkbox-row">
+                <Checkbox
+                  checked={draft.speech.english_accents.includes("british")}
+                  disabled={!speechEnabled}
+                  onCheckedChange={(checked) =>
+                    updateDraft(
+                      setDraft,
+                      userEditedRef,
+                      editVersionRef,
+                      (next) => {
+                        next.speech.english_accents = toggleSpeechAccent(
+                          next.speech.english_accents,
+                          "british",
+                          checked === true,
+                        );
+                        next.speech.english_accent = preferredSpeechAccent(
+                          next.speech.english_accents,
+                        );
+                      },
+                    )
+                  }
+                />
+                <span>{labels.englishAccentBritish}</span>
+              </label>
+            </div>
+          </Field>}
+          <SpeechSliderField
+            disabled={!speechEnabled}
+            label={labels.speechRate}
+            max={3}
+            min={0.1}
+            step={0.1}
+            value={draft.speech.rate}
+            formatValue={(value) => `${value.toFixed(1)}x`}
+            onChange={(value) =>
+              updateDraft(
+                setDraft,
+                userEditedRef,
+                editVersionRef,
+                (next) => (next.speech.rate = value),
+              )
+            }
+          />
+          <SpeechSliderField
+            disabled={!speechEnabled}
+            label={labels.speechVolume}
+            max={1}
+            min={0}
+            step={0.05}
+            value={draft.speech.volume}
+            formatValue={(value) => `${Math.round(value * 100)}%`}
+            onChange={(value) =>
+              updateDraft(
+                setDraft,
+                userEditedRef,
+                editVersionRef,
+                (next) => (next.speech.volume = value),
+              )
+            }
+          />
+        </div>
+      </Tabs.Content>
+      {showMacOsDiagnostics && (
+        <Tabs.Content className="settings-tab-panel" value="diagnostics">
+          <DiagnosticCard
+            icon={<ShieldCheck size={17} />}
+            label={labels.permissionStatus}
+          >
+            <PermissionSettingRow
+              label={labels.diagnosticsScreenRecording}
+              onOpen={() => void handleOpenSystemSettings("screen_recording")}
+              openLabel={labels.openSystemSettings}
+            />
+            <PermissionSettingRow
+              label={labels.diagnosticsAccessibility}
+              onOpen={() => void handleOpenSystemSettings("accessibility")}
+              openLabel={labels.openSystemSettings}
+            />
+            <PermissionSettingRow
+              label={labels.diagnosticsMicrophone}
+              onOpen={() => void handleOpenSystemSettings("microphone")}
+              openLabel={labels.openSystemSettings}
+            />
+          </DiagnosticCard>
+        </Tabs.Content>
+      )}
+    </Tabs.Root>
   );
 }
 
@@ -626,8 +452,11 @@ function DiagnosticCard({
   icon,
   label,
 }: {
+  /** 可从此处打开的系统设置项。 */
   children: React.ReactNode;
+  /** 权限分类图标。 */
   icon: React.ReactNode;
+  /** 权限分类标题。 */
   label: string;
 }) {
   return (
@@ -647,8 +476,11 @@ function PermissionSettingRow({
   onOpen,
   openLabel,
 }: {
+  /** 系统权限名称。 */
   label: string;
+  /** 请求打开对应的系统偏好设置。 */
   onOpen: () => void;
+  /** 跳转按钮的本地化文案。 */
   openLabel: string;
 }) {
   return (
@@ -668,6 +500,7 @@ function PermissionSettingRow({
   );
 }
 
+/** 快捷键和独立的恢复默认操作共享一行。 */
 function HotkeySettingField({
   defaultValue,
   label,
@@ -675,10 +508,15 @@ function HotkeySettingField({
   onChange,
   value,
 }: {
+  /** 恢复时使用的出厂组合键。 */
   defaultValue: string;
+  /** 按键绑定的操作名称。 */
   label: string;
+  /** 当前界面语言的文案。 */
   labels: ReturnType<typeof labelsForLanguage>;
+  /** 写入尚未保存的按键组合。 */
   onChange: (value: string) => void;
+  /** 当前绑定的原生组合键。 */
   value: string;
 }) {
   const normalizedValue = normalizeShortcutForConfig(value);
@@ -689,6 +527,7 @@ function HotkeySettingField({
       <FieldLabel>{label}</FieldLabel>
       <div className="settings-hotkey-row">
         <HotkeyInput
+          label={label}
           labels={labels}
           value={value}
           onChange={onChange}
@@ -863,48 +702,33 @@ function SettingsChoiceCard({
   );
 }
 
-function SettingsTabButton({
-  active,
-  icon,
-  label,
-  onClick,
-}: {
-  active: boolean;
-  icon: React.ReactNode;
-  label: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      aria-pressed={active}
-      className={active ? "settings-tab is-active" : "settings-tab"}
-      onClick={onClick}
-      type="button"
-    >
-      {icon}
-      {label}
-    </button>
-  );
-}
-
+/** 捕获组合键，保留 Tab 在各设置项间的焦点导航。 */
 function HotkeyInput({
+  label,
   labels,
   value,
   onChange,
 }: {
+  /** 输入框对应的快捷操作名称。 */
+  label: string;
+  /** 录入提示使用的本地化文案。 */
   labels: ReturnType<typeof labelsForLanguage>;
+  /** 当前配置中的按键值。 */
   value: string;
+  /** 接收规范化后的按键组合。 */
   onChange: (value: string) => void;
 }) {
   const shortcutPlatform = useMemo(desktopPlatform, []);
 
   return (
     <Input
-      value={formatShortcutForPlatform(value, shortcutPlatform)}
+      aria-label={label}
+      value={formatShortcutForPlatform(value, shortcutPlatform).split("+").join(" + ")}
       onChange={(event) =>
         onChange(normalizeShortcutForConfig(event.target.value))
       }
       onKeyDown={(event) => {
+        if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) return;
         event.preventDefault();
         const shortcut = shortcutFromKeyboardEvent(event, shortcutPlatform);
         if (shortcut) onChange(shortcut);

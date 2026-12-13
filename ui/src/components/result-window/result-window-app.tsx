@@ -1,6 +1,6 @@
 import type * as React from "react";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
-import { Copy, LoaderCircle, Volume2, X } from "lucide-react";
+import { Check, ChevronDown, Copy, LoaderCircle, Volume2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { events, getConfig, getResultSnapshot, unpinResultWindow } from "@/lib/api";
 import { sourceLabel, targetLangLabel } from "@/lib/format";
@@ -11,10 +11,6 @@ import { copyText, tauriListen } from "@/lib/tauri";
 import type { AppConfig, DictionaryEntry, HistoryRecord, PinnedResultPayload, TranslationResult } from "@/lib/types";
 import { DictionaryPanel } from "@/components/dictionary-panel";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Field, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 type SpeechAccent = "american" | "british";
@@ -37,10 +33,19 @@ export function ResultWindowApp() {
   const [speechPreparing, setSpeechPreparing] = useState(false);
   const [activeSpeechKey, setActiveSpeechKey] = useState<string | null>(null);
   const labels = labelsForLanguage(config?.ui.language);
-  const labelsRef = useRef(labels);
-  labelsRef.current = labels;
-  const [status, setStatus] = useState(labels.pinnedResultWindow);
+  const readerRef = useRef<HTMLDivElement>(null);
+  const [sourceExpanded, setSourceExpanded] = useState(true);
+  const [status, setStatus] = useState("");
+  const hasTranslation = Boolean(result.trim());
+  const copied = status === labels.resultCopied;
   const speechReady = Boolean(config) && isSpeechSupported(config?.speech);
+
+  /** 复制成功只短暂改变按钮图标，避免在小窗口中挤动正文。 */
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setStatus(""), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
 
   /** 同步主窗口的朗读配置，并释放迟到的监听注册结果。 */
   useEffect(() => {
@@ -119,19 +124,16 @@ export function ResultWindowApp() {
             if (disposed) return;
             eventVersion += 1;
             applySnapshot(event.payload);
-            setStatus(labelsRef.current.pinnedResultWindow);
           })),
           register(tauriListen<TranslationResult>(events.resultTranslation, (event) => {
             if (disposed) return;
             eventVersion += 1;
-            applyTranslation(event.payload);
-            setStatus(labelsRef.current.regionTranslated);
+            applySnapshot(event.payload);
           })),
           register(tauriListen<HistoryRecord>(events.resultSelection, (event) => {
             if (disposed) return;
             eventVersion += 1;
-            applyHistory(event.payload);
-            setStatus(labelsRef.current.textTranslated);
+            applySnapshot(event.payload);
           })),
         ]);
         if (disposed) return;
@@ -139,7 +141,6 @@ export function ResultWindowApp() {
         const snapshot = await getResultSnapshot();
         if (!disposed && versionBeforeLoad === eventVersion && snapshot) {
           applySnapshot(snapshot);
-          setStatus(labelsRef.current.pinnedResultWindow);
         }
       } catch (error) {
         if (!disposed) setStatus(error instanceof Error ? error.message : String(error));
@@ -169,10 +170,12 @@ export function ResultWindowApp() {
     setActiveSpeechKey(null);
   }, [activeSpeechKey, speechReady]);
 
-  /** 替换结果前停止旧文本朗读。 */
+  /** 三种结果共用同一阅读区，切换后回到新译文开头并保留原文展开偏好。 */
   function applySnapshot(snapshot: PinnedResultPayload) {
     stopSpeech();
     setActiveSpeechKey(null);
+    setStatus("");
+    readerRef.current?.scrollTo({ top: 0 });
     setSourceKind(snapshot.source);
     setSourceText(snapshot.source_text);
     setResult(snapshot.translated_text);
@@ -180,36 +183,15 @@ export function ResultWindowApp() {
     setDictionaryEntries(snapshot.dictionary_entries ?? []);
   }
 
-  /** 接收新译文时废弃旧会话。 */
-  function applyTranslation(output: TranslationResult) {
-    stopSpeech();
-    setActiveSpeechKey(null);
-    setSourceKind(output.source);
-    setSourceText(output.source_text);
-    setResult(output.translated_text);
-    setTargetLang(output.target_lang);
-    setDictionaryEntries(output.dictionary_entries ?? []);
-  }
-
-  /** 切换历史记录时停止先前播放。 */
-  function applyHistory(record: HistoryRecord) {
-    stopSpeech();
-    setActiveSpeechKey(null);
-    setSourceKind(record.source);
-    setSourceText(record.source_text);
-    setResult(record.translated_text);
-    setTargetLang(record.target_lang);
-    setDictionaryEntries(record.dictionary_entries ?? []);
-  }
-
-  /** 将当前译文复制到系统剪贴板并展示执行结果。 */
+  /** 仅识别文字时复制原文，其余情况复制完整译文。 */
   async function handleCopy() {
-    if (!result.trim()) {
+    const text = hasTranslation ? result : sourceText;
+    if (!text.trim()) {
       setStatus(labels.noResultToCopy);
       return;
     }
     try {
-      await copyText(result);
+      await copyText(text);
       setStatus(labels.resultCopied);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error));
@@ -253,7 +235,7 @@ export function ResultWindowApp() {
         /** 取消或正常结束时恢复空闲文案，保留回退和故障说明。 */
         onEnd: () => {
           setActiveSpeechKey((current) => current === key ? null : current);
-          setStatus((current) => current === labels.speechPreparing || current === labels.speechStarted ? labels.ready : current);
+          setStatus((current) => current === labels.speechPreparing || current === labels.speechStarted ? "" : current);
         },
         onNotice: (message: string) => setStatus(message),
         onError: (message?: string) => {
@@ -290,8 +272,8 @@ export function ResultWindowApp() {
             <SpeechButton
               active={activeSpeechKey === `${scope}:american`}
               preparingLabel={speechPreparing ? labels.speechPreparing : undefined}
-              accentLabel="美"
-              ariaLabel={disabled ? tooltipLabel : `${label}：美式发音`}
+              accentLabel={labels.englishAccentAmericanShort}
+              ariaLabel={disabled ? tooltipLabel : `${label}: ${labels.englishAccentAmerican}`}
               disabled={disabled}
               tooltipLabel={disabled ? tooltipLabel : undefined}
               onClick={() => handleSpeak(text, lang, `${scope}:american`, "american")}
@@ -301,8 +283,8 @@ export function ResultWindowApp() {
             <SpeechButton
               active={activeSpeechKey === `${scope}:british`}
               preparingLabel={speechPreparing ? labels.speechPreparing : undefined}
-              accentLabel="英"
-              ariaLabel={disabled ? tooltipLabel : `${label}：英式发音`}
+              accentLabel={labels.englishAccentBritishShort}
+              ariaLabel={disabled ? tooltipLabel : `${label}: ${labels.englishAccentBritish}`}
               disabled={disabled}
               tooltipLabel={disabled ? tooltipLabel : undefined}
               onClick={() => handleSpeak(text, lang, `${scope}:british`, "british")}
@@ -333,53 +315,56 @@ export function ResultWindowApp() {
   }
 
   return (
-    <main className="min-h-screen p-3">
-      <Card>
-        <CardHeader className="flex flex-row items-start justify-between gap-3">
-          <div>
-            <CardTitle>{labels.pinnedResult}</CardTitle>
-            <p className="mt-1 text-sm text-muted-foreground">{status}</p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            {renderSpeechButtons(sourceText, resolveSourceSpeechLang(sourceText), "source", labels.playSource)}
-            {renderSpeechButtons(result, targetLang, "translation", labels.playTranslation)}
-            <IconTooltipButton label={labels.copy} onClick={handleCopy} variant="primary">
-              <Copy size={15} />
-            </IconTooltipButton>
-            <Button size="sm" onClick={handleClose}>
-              <X size={15} />
-              {labels.close}
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent className="grid gap-3">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field>
-              <FieldLabel>{labels.sourceType}</FieldLabel>
-              <Input value={sourceLabel(sourceKind, labels)} readOnly />
-            </Field>
-            <Field>
-              <FieldLabel>{labels.targetLanguage}</FieldLabel>
-              <Input value={targetLangLabel(targetLang, labels)} readOnly />
-            </Field>
-          </div>
-          <Field>
-            <FieldLabel>{labels.sourceText}</FieldLabel>
-            <Textarea value={sourceText} readOnly />
-          </Field>
-          <Field>
-            <FieldLabel>{labels.translationText}</FieldLabel>
-            <Textarea className="min-h-32" value={result} readOnly />
-          </Field>
-          <DictionaryPanel
-            compact
-            activeSpeechKey={activeSpeechKey}
-            entries={dictionaryEntries}
-            labels={labels}
-            onSpeakEntry={(entry, key) => handleSpeak(entry.headword, "en", key, undefined, entry.audio_url)}
-          />
-        </CardContent>
-      </Card>
+    <main className="result-reader" aria-label={labels.pinnedResult}>
+      <header className="reader-toolbar">
+        <h1>{sourceLabel(sourceKind, labels)}{targetLang && hasTranslation && ` · ${targetLangLabel(targetLang, labels, config?.ui.language)}`}</h1>
+        <IconTooltipButton
+          label={hasTranslation ? labels.copyTranslation : labels.copySource}
+          disabled={!hasTranslation && !sourceText.trim()}
+          onClick={handleCopy}
+          variant="quiet"
+          className="reader-copy"
+        >
+          {copied ? <Check size={16} /> : <Copy size={16} />}
+        </IconTooltipButton>
+        <IconTooltipButton label={labels.close} onClick={handleClose} variant="ghost">
+          <X size={17} />
+        </IconTooltipButton>
+      </header>
+      <div role="status" className={!status || copied || status === labels.speechStarted || status === labels.speechPreparing ? "sr-only" : "reader-notice"}>{status}</div>
+      <div className="reader-body" ref={readerRef}>
+        {hasTranslation && (
+          <section className="reader-translation">
+            <div className="reader-heading">
+              <h2>{labels.translationText}</h2>
+              {renderSpeechButtons(result, targetLang, "translation", labels.playTranslation)}
+            </div>
+            <p dir="auto">{result}</p>
+          </section>
+        )}
+        {sourceText.trim() && (
+          <section className="reader-source">
+            <div className="reader-heading">
+              <h2>
+                {hasTranslation ? (
+                  <button type="button" aria-expanded={sourceExpanded} aria-controls="reader-original" onClick={() => setSourceExpanded(!sourceExpanded)}>
+                    {labels.sourceText}<ChevronDown size={15} aria-hidden="true" />
+                  </button>
+                ) : labels.sourceText}
+              </h2>
+              {renderSpeechButtons(sourceText, resolveSourceSpeechLang(sourceText), "source", labels.playSource)}
+            </div>
+            <p id="reader-original" dir="auto" hidden={hasTranslation && !sourceExpanded}>{sourceText}</p>
+          </section>
+        )}
+        <DictionaryPanel
+          compact
+          activeSpeechKey={activeSpeechKey}
+          entries={dictionaryEntries}
+          labels={labels}
+          onSpeakEntry={(entry, key) => handleSpeak(entry.headword, "en", key, undefined, entry.audio_url)}
+        />
+      </div>
     </main>
   );
 }
@@ -415,7 +400,7 @@ function SpeechButton({
       onClick={onClick}
       label={active && preparingLabel ? preparingLabel : tooltipLabel ?? ariaLabel}
       pressed={active}
-      variant="secondary"
+      variant="ghost"
       size={accentLabel ? "sm" : "icon"}
       disabled={disabled}
     >

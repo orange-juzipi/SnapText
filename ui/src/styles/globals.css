@@ -3016,18 +3016,51 @@ textarea:focus {
   border-radius: var(--radius-small);
 }
 
-.snaptext-window-result main {
-  min-height: 100vh;
-  background: var(--color-background);
-  padding: 18px;
+/* 固钉窗口只滚动阅读区，复制和关闭始终留在顶部。 */
+.result-reader {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--color-card);
 }
 
-.snaptext-window-result main > section {
-  max-width: 1040px;
-  margin: 0 auto;
-  border-radius: var(--radius-panel);
-  box-shadow: var(--shadow-panel);
+.reader-toolbar, .reader-heading, .reader-heading button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
 }
+
+.reader-toolbar {
+  flex: none;
+  min-height: 50px;
+  padding: 8px 12px 8px 18px;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-background);
+}
+
+.reader-toolbar h1, .reader-heading h2 {
+  margin: 0 auto 0 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.reader-toolbar h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.result-reader .group\/snaptext-button { flex: none; height: 30px; min-height: 30px; min-width: 30px; }
+.result-reader .group\/snaptext-button[class*="w-9"] { width: 30px; }
+.result-reader .reader-copy { color: var(--color-import-ink); background: var(--color-import-surface); }
+.result-reader .reader-copy:hover { color: var(--color-primary); }
+.reader-notice { max-height: 25vh; overflow: auto; overflow-wrap: anywhere; padding: 6px 18px; font-size: 12px; user-select: text; }
+.reader-body { flex: 1; min-height: 0; overflow: auto; padding-inline: clamp(16px, 4vw, 32px); scrollbar-width: thin; }
+.reader-body > section { max-width: 74ch; margin-inline: auto; }
+.reader-body > :is(.reader-translation, .reader-source) { padding-block: 10px 16px; }
+.reader-heading { min-height: 30px; color: var(--color-muted-foreground); }
+.reader-heading button[aria-expanded] { min-height: 30px; cursor: pointer; }
+.reader-heading button[aria-expanded]:hover { color: var(--color-primary); }
+.reader-heading button[aria-expanded="false"] svg { transform: rotate(-90deg); }
+.reader-body p { margin: 5px 0 0; font-size: 17px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
+.reader-translation + .reader-source { border-top: 1px solid var(--color-border); }
+.reader-translation + .reader-source p { font-size: 15px; }
+.reader-body .dictionary-panel { margin-bottom: 16px; }
 
 .overlay-status-bar {
   min-height: 48px;
@@ -3187,10 +3220,6 @@ textarea:focus {
     padding: 16px;
   }
 
-  .snaptext-window-result main {
-    padding: 10px;
-  }
-
   /* Keep every settings destination visible on narrow screens instead of hiding the last tab in a scroller. */
   .settings-tab-list {
     display: grid;
@@ -3330,19 +3359,6 @@ input[type="range"]:disabled {
     margin-top: 2px;
   }
 
-  .snaptext-window-result main > section > div:first-child {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .snaptext-window-result main > section > div:first-child > div:last-child {
-    width: 100%;
-    justify-content: flex-start;
-  }
-
-  .snaptext-window-result main > section > div:first-child p {
-    white-space: nowrap;
-  }
 }
 
 @media (max-width: 560px) {

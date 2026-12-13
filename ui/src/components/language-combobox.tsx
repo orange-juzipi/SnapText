@@ -25,6 +25,8 @@ type LanguageComboboxProps = {
   includeAuto?: boolean;
   /** 自动模式下实际识别或选择的语言，只影响收起时的显示。 */
   resolvedLanguage?: string;
+  /** 已识别的源语言文案，目标语言由翻译方向决定，不标为识别结果。 */
+  resolvedLabelFormat?: string;
   /** Optional trigger styling. */
   className?: string;
   /** Accessible name for the language selector. */
@@ -40,6 +42,7 @@ export function LanguageCombobox({
   uiLanguage,
   includeAuto = false,
   resolvedLanguage,
+  resolvedLabelFormat,
   className,
   ariaLabel,
   onChange,
@@ -53,6 +56,10 @@ export function LanguageCombobox({
   const selectedLabel = displayedCode === AUTO_SOURCE_LANG && isAuto
     ? labels.autoDetectLanguage
     : languageDisplayName(displayedCode, uiLanguage) || labels.noTarget;
+  const hasResolvedLanguage = isAuto && displayedCode !== AUTO_SOURCE_LANG;
+  const triggerLabel = hasResolvedLanguage && resolvedLabelFormat
+    ? resolvedLabelFormat.replace("{language}", selectedLabel)
+    : selectedLabel;
   const filteredLanguages = useMemo(() => {
     const normalizedQuery = normalizeLanguageSearchText(query);
     if (!normalizedQuery) return GOOGLE_TRANSLATE_LANGUAGES;
@@ -105,9 +112,9 @@ export function LanguageCombobox({
           className={cn("language-combobox-trigger", className)}
           variant="secondary"
           aria-label={ariaLabel}
-          title={isAuto && selectedLabel !== labels.autoDetectLanguage ? `${labels.autoDetectLanguage} · ${selectedLabel}` : selectedLabel}
+          title={hasResolvedLanguage && !resolvedLabelFormat ? `${labels.autoDetectLanguage} · ${selectedLabel}` : triggerLabel}
         >
-          <span>{selectedLabel}</span>
+          <span>{triggerLabel}</span>
           <ChevronDown size={14} aria-hidden="true" />
         </Button>
       </Popover.Trigger>
