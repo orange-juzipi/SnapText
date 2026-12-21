@@ -6,6 +6,9 @@ mod local;
 #[cfg(feature = "local-ocr")]
 pub use local::*;
 
+/// 桌面端识别和本机重试共用的单张图片像素上限。
+pub const MAX_IMAGE_PIXELS: u64 = 24_000_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TextLine {
     /// 此行识别出的原文。

@@ -3,10 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageFormat, RgbaImage};
-use snaptext_core::{Error, Result, screenshot::ImageMeta};
+use snaptext_core::{Error, Result, ocr::MAX_IMAGE_PIXELS, screenshot::ImageMeta};
 
 const MAX_IMAGE_PAYLOAD_BYTES: usize = 25 * 1024 * 1024;
-const MAX_IMAGE_PIXELS: u64 = 24_000_000;
 /// Monotonic identifier prevents overlapping screenshots from sharing overlay ownership.
 static SCREENSHOT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 

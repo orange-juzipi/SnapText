@@ -60,7 +60,7 @@ export function SettingsPage() {
   const flushSaveRef = useRef<() => void>(() => {});
   const editVersionRef = useRef(0);
   const speechEnabled = draft?.speech.enabled ?? false;
-  const showMacOsDiagnostics = desktopPlatform() === "macos";
+  const isMacOs = desktopPlatform() === "macos";
   const labels = labelsForLanguage(
     draft?.ui.language ?? configQuery.data?.ui.language,
   );
@@ -70,7 +70,7 @@ export function SettingsPage() {
     { value: "hotkeys", icon: Keyboard, label: labels.settingsHotkeys },
     { value: "provider", icon: ServerCog, label: labels.provider },
     { value: "speech", icon: Volume2, label: labels.speech },
-    ...(showMacOsDiagnostics ? [{ value: "diagnostics", icon: Stethoscope, label: labels.diagnostics }] : []),
+    ...(isMacOs ? [{ value: "diagnostics", icon: Stethoscope, label: labels.diagnostics }] : []),
   ];
   const activeTab = tabs.some((tab) => tab.value === requestedTab) ? requestedTab : "interface";
   latestDraftRef.current = draft ? { draft, version: editVersionRef.current } : null;
@@ -139,6 +139,22 @@ export function SettingsPage() {
     })();
     saveQueueRef.current = pendingSave;
     return pendingSave;
+  }
+
+  /** 上传授权立即保存，失败时恢复原开关，保留尚未提交的其他偏好。 */
+  async function changeCloudFallback(checked: boolean) {
+    const latest = latestDraftRef.current;
+    if (!latest) return;
+    const wasEdited = userEditedRef.current;
+    const next = structuredClone(latest.draft);
+    next.ocr.cloud_fallback = checked;
+    const version = ++editVersionRef.current;
+    userEditedRef.current = true;
+    setDraft(next);
+    if (!(await saveConfig(next, version)) && editVersionRef.current === version) {
+      userEditedRef.current = wasEdited;
+      setDraft(latest.draft);
+    }
   }
 
   /** 先补交普通偏好，服务修改单独排队；失败的服务不会进入防抖或离页保存。 */
@@ -231,6 +247,23 @@ export function SettingsPage() {
               <small className="settings-inline-description">{labels.autoTranslateDescription}</small>
             </span>
           </label>
+          {isMacOs && (
+            <label className="settings-switch-row">
+              <Switch
+                aria-label={labels.cloudOcrFallback}
+                aria-describedby="cloud-ocr-fallback-description"
+                checked={draft.ocr.cloud_fallback ?? false}
+                disabled={updateConfig.isPending}
+                onCheckedChange={changeCloudFallback}
+              />
+              <span>
+                <strong>{labels.cloudOcrFallback}</strong>
+                <small id="cloud-ocr-fallback-description" className="settings-inline-description">
+                  {labels.cloudOcrFallbackDescription}
+                </small>
+              </span>
+            </label>
+          )}
           <Field>
             <FieldLabel>{labels.resultDock}</FieldLabel>
             <Select
@@ -418,7 +451,7 @@ export function SettingsPage() {
           />
         </div>
       </Tabs.Content>
-      {showMacOsDiagnostics && (
+      {isMacOs && (
         <Tabs.Content className="settings-tab-panel" value="diagnostics">
           <DiagnosticCard
             icon={<ShieldCheck size={17} />}

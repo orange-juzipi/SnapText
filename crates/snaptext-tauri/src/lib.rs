@@ -1464,18 +1464,7 @@ async fn ocr_dynamic_image_inner(state: &AppState, image: DynamicImage) -> Resul
     }
     #[cfg(target_os = "macos")]
     {
-        let text_lines = ocr.run(image).await?;
-        let source_text = snaptext_core::ocr::aggregate_text(&text_lines);
-        if source_text.trim().is_empty() {
-            return Err(Error::Ocr(
-                "OCR did not detect any translatable text".to_owned(),
-            ));
-        }
-
-        Ok(OcrTextResult {
-            source_text,
-            text_lines,
-        })
+        model::recognize_macos(&ocr, &state.config, image).await
     }
 }
 

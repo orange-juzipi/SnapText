@@ -115,6 +115,7 @@ const AUTO_TRANSLATE_DEBOUNCE_MS = 500;
 export function WorkspacePage() {
   const usesCloudOcr = desktopPlatform() !== "macos";
   const configQuery = useConfigQuery();
+  const cloudFallback = !usesCloudOcr && configQuery.data?.ocr.cloud_fallback === true;
   const labels = labelsForLanguage(configQuery.data?.ui.language);
   const workspace = useWorkspaceState();
 
@@ -533,8 +534,8 @@ export function WorkspacePage() {
     const file = Array.from(event.clipboardData.files).find((candidate) => candidate.type.startsWith("image/"));
     if (!file) return;
     event.preventDefault();
-    // 云端识别先展示图片，由用户点击标明上传作用的按钮后发送。
-    void loadImageFile(file, !usesCloudOcr);
+    // 只有确认使用纯本机 OCR 时才直接处理粘贴内容，可能上传时先允许用户裁剪。
+    void loadImageFile(file, !usesCloudOcr && configQuery.data?.ocr.cloud_fallback === false);
   }
 
   /** Starts a bounded crop gesture on the imported image preview. */
@@ -1037,7 +1038,7 @@ export function WorkspacePage() {
           previewFilter={`${imagePreprocess.grayscale ? "grayscale(1) " : ""}contrast(${imagePreprocess.contrast})`}
           busy={imageProcessing}
           settingsOpen={imageSettingsOpen}
-          processLabel={usesCloudOcr ? labels.cloudImageTranslate : labels.imageOcrAndTranslate}
+          processLabel={usesCloudOcr ? labels.cloudImageTranslate : cloudFallback ? labels.fallbackImageTranslate : labels.imageOcrAndTranslate}
           onPreview={() => setImageViewerOpen(true)}
           onProcess={() => void handleImageProcess(true)}
           onSettings={() => setImageSettingsOpen(true)}

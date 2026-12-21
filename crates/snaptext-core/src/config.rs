@@ -92,8 +92,13 @@ pub struct HotkeyConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct OcrConfig {
+    /// 本地 Paddle 识别模型所在的目录。
     pub model_dir: ModelDir,
+    /// 本地模型的 GPU 使用偏好。
     pub use_gpu: bool,
+    /// macOS 本机识别失败时，是否允许将本次识别区域发送到 SnapText Cloud。
+    #[serde(default)]
+    pub cloud_fallback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -368,6 +373,7 @@ impl Default for AppConfig {
             ocr: OcrConfig {
                 model_dir: ModelDir::Bundled("bundled".to_owned()),
                 use_gpu: false,
+                cloud_fallback: false,
             },
             speech: SpeechConfig::default(),
         }
@@ -916,6 +922,25 @@ mod tests {
         assert_eq!(normalized.hotkeys.screenshot, "Super+Alt+T");
         assert_eq!(normalized.hotkeys.selection, "CmdOrCtrl+Shift+Y");
         normalized.validate().expect("normalized hotkeys");
+    }
+
+    /// 旧配置与新安装均保持本地识别，显式开启云端重试后可以跨重启保留。
+    #[test]
+    fn cloud_ocr_fallback_requires_explicit_opt_in() {
+        let legacy: OcrConfig = serde_yaml::from_str("model_dir: bundled\nuse_gpu: false\n")
+            .expect("legacy OCR config");
+        let mut config = AppConfig::default();
+        assert!(!legacy.cloud_fallback);
+        assert!(!config.ocr.cloud_fallback);
+
+        let dir = tempfile::tempdir().expect("config directory");
+        let path = Some(dir.path().join("config.yaml"));
+        for enabled in [true, false] {
+            config.ocr.cloud_fallback = enabled;
+            config.save(path.clone()).expect("save OCR preference");
+            let loaded = AppConfig::load_or_default(path.clone()).expect("load OCR preference");
+            assert_eq!(loaded.ocr.cloud_fallback, enabled);
+        }
     }
 
     #[test]

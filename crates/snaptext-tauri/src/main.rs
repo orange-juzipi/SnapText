@@ -18,7 +18,13 @@ use std::{
 #[cfg(debug_assertions)]
 const DEV_SERVER_ADDR: &str = "127.0.0.1:1420";
 
+/// 识别子进程只处理管道中的图片，无需启动窗口、快捷键、配置和历史记录。
 fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if snaptext_core::ocr::run_vision_worker_if_requested()? {
+        return Ok(());
+    }
+
     init_tracing();
 
     let _frontend = start_dev_frontend_if_needed()?;

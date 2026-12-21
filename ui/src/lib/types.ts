@@ -60,8 +60,12 @@ export type LocalHttpConfig = {
 };
 
 export type OcrConfig = {
+  /** 本地 Paddle 识别模型所在的目录。 */
   model_dir: string;
+  /** 本地模型的 GPU 使用偏好。 */
   use_gpu: boolean;
+  /** 是否允许 macOS 在本机识别失败时为本次选区请求云端识别。 */
+  cloud_fallback: boolean;
 };
 
 /** 用户本机 OpenAI-compatible TTS 服务配置。 */

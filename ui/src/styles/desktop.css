@@ -380,6 +380,8 @@
 .settings-tab-panel :is(.settings-interface-stack, .settings-grid) > div > p:empty { display: none; }
 .settings-tab-panel :is(.settings-interface-stack, .settings-grid) select { width: min(100%, 320px); }
 .settings-tab-panel :is(select, input:not([type="range"], [type="checkbox"]), .group\/snaptext-button) { min-height: 34px; height: 34px; font-size: 13px; }
+/* 为上传范围说明留出整行可用宽度，开关保持右对齐。 */
+.settings-tab-panel .settings-interface-stack > .settings-switch-row { grid-template-columns: minmax(0, 1fr) auto; }
 .settings-tab-panel .settings-switch-row [role="switch"] { grid-column: 2; grid-row: 1; justify-self: end; }
 .settings-tab-panel .settings-switch-row > span { grid-column: 1; grid-row: 1; }
 .settings-tab-panel .settings-checkbox-stack { display: flex; flex-wrap: wrap; gap: 16px; }

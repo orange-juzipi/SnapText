@@ -8,6 +8,7 @@ import type { AppConfig } from "../src/lib/types";
 function configuration(): AppConfig {
   return {
     ui: { language: "zh_cn", theme: "light" },
+    ocr: { model_dir: "bundled", use_gpu: false, cloud_fallback: false },
     translator: {
       provider: "google_web",
       snaptext_cloud: { endpoint: "https://example.com", device_id: " test-device ", enabled: true, privacy_sensitive: true },
@@ -42,6 +43,20 @@ test("merges a direct-provider draft without reverting unrelated settings", () =
   expect(saved.translator.provider).toBe("google_web");
   expect(saved.translator.snaptext_cloud.privacy_sensitive).toBe(true);
   expect(current.translator.provider).toBe("snaptext_cloud");
+});
+
+/** 翻译源的草稿不能开启或关闭本机 OCR 的云端重试。 */
+test("keeps OCR upload permission independent of the translation provider", () => {
+  for (const enabled of [false, true]) {
+    const current = configuration();
+    current.ocr.cloud_fallback = enabled;
+    const draft = configuration();
+    draft.ocr.cloud_fallback = !enabled;
+    draft.translator.provider = enabled ? "google_web" : "snaptext_cloud";
+    const saved = sanitizeProviderConfig(mergeProviderConfig(current, draft));
+    expect(saved.ocr.cloud_fallback).toBe(enabled);
+    expect(saved.translator.snaptext_cloud.enabled).toBe(!enabled);
+  }
 });
 
 /** 旧配置和别名规范化后，两处入口始终识别同一服务且名称可区分。 */

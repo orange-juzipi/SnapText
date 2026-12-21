@@ -1,4 +1,4 @@
-//! Windows 和 Linux 使用的云端 OCR，与翻译服务的选择独立。
+//! Windows、Linux 的默认 OCR 以及 macOS 可选的云端重试，与翻译服务的选择独立。
 use std::{io::Write, time::Duration};
 
 use bytes::Bytes;
