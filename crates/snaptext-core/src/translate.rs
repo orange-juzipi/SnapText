@@ -72,12 +72,15 @@ struct SnapTextCloudTranslateResponse {
 
 #[derive(Debug, Deserialize)]
 struct SnapTextCloudErrorResponse {
+    /// 云端标准错误详情。
     error: Option<SnapTextCloudErrorBody>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SnapTextCloudErrorBody {
+    /// 用于区分签名过期、设备注销和业务错误的稳定错误码。
     code: Option<String>,
+    /// 服务端返回的错误说明。
     message: Option<String>,
 }
 
@@ -278,6 +281,7 @@ impl LocalHttpTranslator {
 
 #[async_trait]
 impl Translator for SnapTextCloudTranslator {
+    /// 按输入顺序逐条翻译，各条请求独立处理认证错误。
     async fn translate(&self, req: TranslateRequest) -> Result<TranslateResponse> {
         validate_translate_request(&req)?;
         if !self.config.enabled {
@@ -299,23 +303,13 @@ impl Translator for SnapTextCloudTranslator {
             let body =
                 serde_json::to_vec(&payload).map_err(|err| Error::Translate(err.to_string()))?;
             let response = send_signed_snaptext_cloud_translate(
+                &self.config,
                 &self.client,
                 &endpoint,
                 &identity,
-                body.clone(),
+                body,
             )
             .await?;
-            let response = match response {
-                Ok(response) => response,
-                Err(error) if error.code.as_deref() == Some("device_not_registered") => {
-                    ensure_snaptext_cloud_registered(&self.config, &self.client, &identity, true)
-                        .await?;
-                    send_signed_snaptext_cloud_translate(&self.client, &endpoint, &identity, body)
-                        .await?
-                        .map_err(snaptext_cloud_error)?
-                }
-                Err(error) => return Err(snaptext_cloud_error(error)),
-            };
             translated_texts.push(response.translated_text);
             dictionary_entries.extend(response.dictionary_entries);
         }
@@ -691,40 +685,54 @@ pub(crate) async fn ensure_snaptext_cloud_registered(
     mark_registered_locally(&config.endpoint, identity.device_id())
 }
 
+/// 校时、重新注册和网络重试各有独立上限，每次发送都重新签名。
 async fn send_signed_snaptext_cloud_translate(
+    config: &SnapTextCloudConfig,
     client: &Client,
     endpoint: &Url,
     identity: &CloudDeviceIdentity,
     body: Vec<u8>,
-) -> Result<std::result::Result<SnapTextCloudTranslateResponse, SnapTextCloudErrorBody>> {
-    // 签名包含 nonce，重试必须为每次发送重新生成签名，避免服务端拒绝重放。
-    for attempt in 0..2 {
-        let response = identity
-            .signed_request(client, reqwest::Method::POST, endpoint, &body)?
+) -> Result<SnapTextCloudTranslateResponse> {
+    let mut auth = identity.request_auth(endpoint);
+    let mut registered_again = false;
+    let mut retried_connection = false;
+    loop {
+        let response = auth
+            .signed_request(client, reqwest::Method::POST, &body)?
             .header("content-type", "application/json")
             .body(body.clone())
             .send()
             .await;
         let response = match response {
             Ok(response) => response,
-            Err(error) if attempt == 0 && (error.is_timeout() || error.is_connect()) => {
+            Err(error) if !retried_connection && (error.is_timeout() || error.is_connect()) => {
+                retried_connection = true;
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
             Err(error) => return Err(error.into()),
         };
+        let time = auth.observe_response(&response);
         let status = response.status();
         let text = response.text().await?;
-        if !status.is_success() {
-            return Ok(Err(parse_snaptext_cloud_error(status, &text)));
+        if status.is_success() {
+            return serde_json::from_str(&text).map_err(|err| Error::Translate(err.to_string()));
         }
-        return serde_json::from_str(&text)
-            .map(Ok)
-            .map_err(|err| Error::Translate(err.to_string()));
+        let error = parse_snaptext_cloud_error(status, &text);
+        let code = error.code.as_deref();
+        if auth
+            .retry_expired_signature(code, time)
+            .map_err(Error::Translate)?
+        {
+            continue;
+        }
+        if code == Some("device_not_registered") && !registered_again {
+            registered_again = true;
+            ensure_snaptext_cloud_registered(config, client, identity, true).await?;
+            continue;
+        }
+        return Err(snaptext_cloud_error(error));
     }
-    Err(Error::Translate(
-        "cloud request failed after retry".to_owned(),
-    ))
 }
 
 fn parse_snaptext_cloud_error(status: StatusCode, body: &str) -> SnapTextCloudErrorBody {
@@ -1168,8 +1176,11 @@ mod tests {
     }
 
     struct MockServer {
+        /// 回环服务地址，端口由系统分配。
         url: Url,
+        /// 按发送顺序捕获的请求。
         requests: Receiver<RecordedRequest>,
+        /// 响应全部发出后退出的服务线程。
         handle: JoinHandle<()>,
     }
 
@@ -1190,22 +1201,35 @@ mod tests {
 
         /// Serves deterministic status/body pairs to exercise provider failures without Google access.
         fn spawn_responses(responses: Vec<(u16, &'static str)>) -> Self {
+            Self::spawn_with_dates(
+                responses
+                    .into_iter()
+                    .map(|(status, body)| (status, body, None))
+                    .collect(),
+            )
+        }
+
+        /// 为指定响应添加 HTTP Date，模拟云服务与本机的时间差。
+        fn spawn_with_dates(responses: Vec<(u16, &'static str, Option<&'static str>)>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
             let url = Url::parse(&format!("http://{}", listener.local_addr().expect("addr")))
                 .expect("mock server URL");
             let (requests_tx, requests_rx) = mpsc::channel();
 
             let handle = thread::spawn(move || {
-                for (status, response_body) in responses {
+                for (status, response_body, date) in responses {
                     let (mut stream, _) = listener.accept().expect("accept request");
                     let request = read_http_request(&mut stream).expect("read request");
                     requests_tx.send(request).expect("record request");
 
                     // Keep the response intentionally small and deterministic so provider tests
                     // exercise reqwest's JSON/status handling without depending on the network.
+                    let date_header = date
+                        .map(|value| format!("date: {value}\r\n"))
+                        .unwrap_or_default();
                     write!(
                         stream,
-                        "HTTP/1.1 {status} Mock\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status} Mock\r\n{date_header}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                         response_body.len(),
                         response_body
                     )
@@ -1625,22 +1649,24 @@ mod tests {
         assert_eq!(payload["target_lang"], "zh_cn");
     }
 
-    /// 使用回环服务校验已签名的 PNG 上传、失效设备恢复和配额错误。
+    /// 校时和设备重新注册可以连续发生，所有重试都应上传同一份 PNG。
     #[tokio::test]
     async fn cloud_ocr_sends_signed_region_without_translation_or_local_models() {
         use crate::ocr::{BBox, cloud::CloudOcrEngine};
         use sha2::{Digest, Sha256};
         let dir = tempfile::tempdir().expect("test identity directory");
         crate::cloud_auth::set_test_identity_path(dir.path().join("cloud-device.yaml"));
-        let server = MockServer::spawn_responses(vec![
-            (201, "{}"),
-            (401, r#"{"error":{"code":"device_not_registered"}}"#),
-            (201, "{}"),
+        let server = MockServer::spawn_with_dates(vec![
+            (201, "{}", None),
+            (401, EXPIRED_SIGNATURE, Some(CLOUD_DATE)),
+            (401, r#"{"error":{"code":"device_not_registered"}}"#, None),
+            (201, "{}", None),
             (
                 200,
                 r#"{"pages":[{"text":"识别结果","lines":[{"text":"识别结果","confidence":0.9,"bbox":[[-2.5,1.2],[15.2,9.0]]}]}]}"#,
+                None,
             ),
-            (429, r#"{"error":{"code":"ocr_quota_exceeded"}}"#),
+            (429, r#"{"error":{"code":"ocr_quota_exceeded"}}"#, None),
         ]);
         let config = SnapTextCloudConfig {
             endpoint: server.endpoint("/prefix/"),
@@ -1675,17 +1701,21 @@ mod tests {
             [
                 "/prefix/v1/auth/devices",
                 "/prefix/v1/ocr",
+                "/prefix/v1/ocr",
                 "/prefix/v1/auth/devices",
                 "/prefix/v1/ocr",
                 "/prefix/v1/ocr"
             ]
         );
         let upload = &captured[1];
-        assert_eq!(upload.raw_body, captured[3].raw_body);
-        assert_ne!(
-            upload.headers["x-snaptext-nonce"],
-            captured[3].headers["x-snaptext-nonce"]
-        );
+        for retry in [&captured[2], &captured[4]] {
+            assert_eq!(upload.raw_body, retry.raw_body);
+            assert_ne!(
+                upload.headers["x-snaptext-nonce"],
+                retry.headers["x-snaptext-nonce"]
+            );
+            assert_cloud_time(retry);
+        }
         assert_eq!(
             upload.headers["x-snaptext-body-sha256"],
             hex::encode(Sha256::digest(&upload.raw_body))
@@ -1783,6 +1813,126 @@ mod tests {
                 .get("x-snaptext-system-version")
                 .is_some_and(|value| !value.is_empty())
         );
+    }
+
+    const EXPIRED_SIGNATURE: &str = r#"{"error":{"code":"signature_expired","message":"request signature timestamp is outside the allowed window"}}"#;
+    const CLOUD_DATE: &str = "Sat, 09 Mar 2024 16:00:00 GMT";
+
+    /// 允许从读取日期到签名之间有少量处理延迟，单位必须为毫秒。
+    fn assert_cloud_time(request: &RecordedRequest) {
+        let timestamp = request.headers["x-snaptext-timestamp"]
+            .parse::<u64>()
+            .unwrap();
+        assert!((1_710_000_000_000..1_710_000_010_000).contains(&timestamp));
+    }
+
+    /// 校时后重新签名同一份正文，后续翻译直接复用已验证的云端时间。
+    #[tokio::test]
+    async fn snaptext_cloud_recovers_from_expired_signature() {
+        let dir = tempfile::tempdir().expect("test directory");
+        crate::cloud_auth::set_test_identity_path(dir.path().join("cloud-device.yaml"));
+        let server = MockServer::spawn_with_dates(vec![
+            (201, "{}", None),
+            (401, EXPIRED_SIGNATURE, Some(CLOUD_DATE)),
+            (200, r#"{"translated_text":"Bonjour"}"#, None),
+            (200, r#"{"translated_text":"Bonjour"}"#, None),
+        ]);
+        let config = SnapTextCloudConfig {
+            endpoint: server.url.clone(),
+            ..Default::default()
+        };
+        let translator = SnapTextCloudTranslator::new(config, Client::new());
+        for _ in 0..2 {
+            let result = translator
+                .translate(sample_request())
+                .await
+                .expect("translation");
+            assert_eq!(result.translated_texts, ["Bonjour"]);
+        }
+
+        let captured = server.requests.iter().collect::<Vec<_>>();
+        server.handle.join().expect("mock server finished");
+        assert_eq!(captured[0].path, "/v1/auth/devices");
+        let first = &captured[1];
+        let retry = &captured[2];
+        assert_eq!(first.raw_body, retry.raw_body);
+        for header in [
+            "x-snaptext-nonce",
+            "x-snaptext-signature",
+            "x-snaptext-timestamp",
+        ] {
+            assert_ne!(first.headers[header], retry.headers[header]);
+        }
+        for request in &captured[2..] {
+            assert_eq!(request.path, "/v1/translate");
+            assert_cloud_time(request);
+        }
+    }
+
+    /// 日期缺失、无效或校时仍被拒绝时提示用户，对其他认证错误保留原始提示。
+    #[tokio::test]
+    async fn snaptext_cloud_limits_clock_retries_to_expired_signatures() {
+        let dir = tempfile::tempdir().expect("test directory");
+        crate::cloud_auth::set_test_identity_path(dir.path().join("cloud-device.yaml"));
+        let server = MockServer::spawn_with_dates(vec![
+            (201, "{}", None),
+            (401, EXPIRED_SIGNATURE, None),
+            (401, EXPIRED_SIGNATURE, Some("invalid date")),
+            (401, EXPIRED_SIGNATURE, Some(CLOUD_DATE)),
+            (401, EXPIRED_SIGNATURE, Some(CLOUD_DATE)),
+            (
+                401,
+                r#"{"error":{"code":"invalid_signature","message":"invalid"}}"#,
+                Some(CLOUD_DATE),
+            ),
+        ]);
+        let config = SnapTextCloudConfig {
+            endpoint: server.url.clone(),
+            ..Default::default()
+        };
+        let translator = SnapTextCloudTranslator::new(config, Client::new());
+        for _ in 0..3 {
+            let err = translator.translate(sample_request()).await.unwrap_err();
+            assert!(
+                matches!(err, Error::Translate(message) if message.contains("自动设置日期与时间"))
+            );
+        }
+        let err = translator.translate(sample_request()).await.unwrap_err();
+        assert!(matches!(err, Error::Translate(message) if message == "invalid"));
+        let captured = server.requests.iter().collect::<Vec<_>>();
+        server.handle.join().expect("mock server finished");
+        assert_cloud_time(&captured[4]);
+        assert_ne!(
+            captured[4].headers["x-snaptext-timestamp"],
+            captured[5].headers["x-snaptext-timestamp"]
+        );
+    }
+
+    /// 语音的 GET 请求也能独立恢复，校时后按原路径查询额度。
+    #[tokio::test]
+    async fn speech_quota_retries_expired_signature() {
+        let dir = tempfile::tempdir().expect("test directory");
+        crate::cloud_auth::set_test_identity_path(dir.path().join("cloud-device.yaml"));
+        let server = MockServer::spawn_with_dates(vec![
+            (201, "{}", None),
+            (401, EXPIRED_SIGNATURE, Some(CLOUD_DATE)),
+            (
+                200,
+                r#"{"speech":{"free_chars_today":30,"used_chars_today":10,"remaining_chars_today":20,"reset_at":"tomorrow"}}"#,
+                None,
+            ),
+        ]);
+        let config = SnapTextCloudConfig {
+            endpoint: server.url.clone(),
+            ..Default::default()
+        };
+        let quota = crate::speech::quota(&config).await.expect("quota");
+        assert_eq!(quota.remaining_chars_today, 20);
+        let captured = server.requests.iter().collect::<Vec<_>>();
+        server.handle.join().expect("mock server finished");
+        assert_eq!(captured[2].method, "GET");
+        assert_eq!(captured[2].path, "/v1/quota");
+        assert_cloud_time(&captured[2]);
     }
 
     #[tokio::test]

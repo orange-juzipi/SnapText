@@ -1,15 +1,18 @@
 #[cfg(test)]
 use std::cell::RefCell;
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose};
 use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use url::Url;
+use url::{Origin, Url};
 use uuid::Uuid;
 
 use crate::{
@@ -20,35 +23,185 @@ use crate::{
 const AUTH_CONTEXT: &str = "SNAPTEXT-AUTH-V1";
 const DEVICE_ID_PREFIX: &str = "snaptext-desktop";
 const IDENTITY_FILE: &str = "cloud-device.yaml";
+const CLOUD_TIME_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// 按来源复用已由成功请求验证的时间，避免每次翻译都先收到一次 401。
+static CLOUD_TIMES: LazyLock<Mutex<HashMap<Origin, CloudTime>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 用单调时钟推算云端当前时间，系统时间调整不会叠加到校时结果上。
+#[derive(Clone, Copy)]
+pub(crate) struct CloudTime {
+    /// 云端响应的 HTTP Date。
+    server_time: SystemTime,
+    /// 收到响应头的本机时刻。
+    received_at: Instant,
+}
+
+impl CloudTime {
+    /// 长耗时请求可能最后才返回，保留同源服务最近一次通过认证的时间样本。
+    fn remember(self, origin: Origin) {
+        let Ok(mut times) = CLOUD_TIMES.lock() else {
+            return;
+        };
+        times.retain(|_, clock| clock.received_at.elapsed() < CLOUD_TIME_TTL);
+        if times
+            .get(&origin)
+            .is_none_or(|clock| clock.received_at < self.received_at)
+        {
+            times.insert(origin, self);
+        }
+    }
+}
+
+/// 每个逻辑请求独立校时，重试成功后才与同源请求共享。
+pub(crate) struct CloudRequestAuth<'a> {
+    /// 用于每次发送时重新签名的设备身份。
+    identity: &'a CloudDeviceIdentity,
+    /// 签名路径以及用于隔离时间缓存的服务地址。
+    endpoint: &'a Url,
+    /// 本次请求在时间戳被拒后获得的唯一一次校时结果。
+    correction: Option<CloudTime>,
+}
 
 #[derive(Debug, Clone)]
 pub struct CloudDeviceIdentity {
+    /// 云端登记的设备标识。
     device_id: String,
+    /// 仅保存在本机的签名密钥。
     signing_key: SigningKey,
 }
 
 #[derive(Debug, Clone)]
 pub struct SignedCloudRequest {
+    /// 参与签名的 Unix 毫秒时间戳。
     pub timestamp_ms: String,
+    /// 每次发送独立生成的随机数。
     pub nonce: String,
+    /// 原始请求正文的摘要。
     pub body_sha256: String,
+    /// 规范化请求的 Base64 签名。
     pub signature: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredCloudDeviceIdentity {
+    /// 写入本地文件的设备标识。
     device_id: String,
+    /// Base64 编码的设备私钥。
     private_key: String,
 }
 
+impl CloudRequestAuth<'_> {
+    /// 优先使用当前请求得到的时间，其次使用一小时内验证过的同源时间。
+    fn signing_time(&self) -> SystemTime {
+        let clock = self.correction.or_else(|| {
+            CLOUD_TIMES
+                .lock()
+                .ok()?
+                .get(&self.endpoint.origin())
+                .copied()
+        });
+        if let Some(clock) = clock {
+            let elapsed = clock.received_at.elapsed();
+            if elapsed < CLOUD_TIME_TTL {
+                return clock.server_time + elapsed;
+            }
+        }
+        SystemTime::now()
+    }
+
+    /// 对实际传输的原始字节签名，供 JSON 和 multipart 请求共用。
+    pub(crate) fn signed_request(
+        &self,
+        client: &reqwest::Client,
+        method: reqwest::Method,
+        body: &[u8],
+    ) -> Result<reqwest::RequestBuilder> {
+        // 平台信息可能需要运行外部命令，先获取它再生成时间戳。
+        let system_version = crate::translate::system_version();
+        let signed = self.sign(method.as_str(), body)?;
+        Ok(client
+            .request(method, self.endpoint.clone())
+            .header("x-snaptext-device", self.identity.device_id())
+            .header("x-snaptext-timestamp", signed.timestamp_ms)
+            .header("x-snaptext-nonce", signed.nonce)
+            .header("x-snaptext-body-sha256", signed.body_sha256)
+            .header("x-snaptext-signature", signed.signature)
+            .header("x-snaptext-version", env!("CARGO_PKG_VERSION"))
+            .header("x-snaptext-platform", std::env::consts::OS)
+            .header("x-snaptext-system-version", system_version))
+    }
+
+    /// 每次发送都使用当前时间和新 nonce，正文与参与签名的字节保持一致。
+    fn sign(&self, method: &str, body: &[u8]) -> Result<SignedCloudRequest> {
+        let timestamp_ms = self
+            .signing_time()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        self.identity.sign_json_request_with_parts(
+            method,
+            self.endpoint,
+            body,
+            timestamp_ms.to_string(),
+            random_nonce()?,
+        )
+    }
+
+    /// 在消费正文之前提取同源 401 的时间，或在重试通过认证后缓存校时结果。
+    pub(crate) fn observe_response(&self, response: &reqwest::Response) -> Option<CloudTime> {
+        let origin = self.endpoint.origin();
+        if response.url().origin() != origin {
+            return None;
+        }
+        if response.status().is_success()
+            && let Some(clock) = self.correction
+        {
+            clock.remember(origin);
+            return None;
+        }
+        if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return None;
+        }
+        let date = response
+            .headers()
+            .get(reqwest::header::DATE)?
+            .to_str()
+            .ok()?;
+        Some(CloudTime {
+            server_time: httpdate::parse_http_date(date).ok()?,
+            received_at: Instant::now(),
+        })
+    }
+
+    /// 仅在云端明确拒绝签名时间戳时校时一次，避免重复提交已处理的请求。
+    pub(crate) fn retry_expired_signature(
+        &mut self,
+        code: Option<&str>,
+        time: Option<CloudTime>,
+    ) -> std::result::Result<bool, String> {
+        if code != Some("signature_expired") {
+            return Ok(false);
+        }
+        if self.correction.is_none() && time.is_some() {
+            self.correction = time;
+            return Ok(true);
+        }
+        Err("请求时间与云端不一致。请在系统设置中开启自动设置日期与时间后重试。".into())
+    }
+}
+
 impl CloudDeviceIdentity {
+    /// 读取默认位置的设备身份，首次使用时生成并保存。
     pub fn load_or_create(config: &SnapTextCloudConfig) -> Result<Self> {
         Self::load_or_create_at(config, default_identity_path())
     }
 
+    /// 在指定位置读取或创建设备身份，串行处理并发的首次访问。
     pub fn load_or_create_at(config: &SnapTextCloudConfig, path: PathBuf) -> Result<Self> {
         // 首次同时识别、翻译或朗读时，确保所有调用读到同一把设备密钥。
-        static IDENTITY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        static IDENTITY_LOCK: Mutex<()> = Mutex::new(());
         let _guard = IDENTITY_LOCK
             .lock()
             .map_err(|_| Error::Config("无法读取设备身份".into()))?;
@@ -61,49 +214,36 @@ impl CloudDeviceIdentity {
         Ok(identity)
     }
 
+    /// 返回注册与签名共用的设备标识。
     pub fn device_id(&self) -> &str {
         &self.device_id
     }
 
+    /// 导出注册所需的设备公钥。
     pub fn public_key_base64(&self) -> String {
         general_purpose::STANDARD.encode(self.signing_key.verifying_key().to_bytes())
     }
 
-    /// 对实际传输的原始字节签名，供 JSON 和 multipart 请求共用。
-    pub(crate) fn signed_request(
-        &self,
-        client: &reqwest::Client,
-        method: reqwest::Method,
-        endpoint: &Url,
-        body: &[u8],
-    ) -> Result<reqwest::RequestBuilder> {
-        let signed = self.sign_json_request(method.as_str(), endpoint, body)?;
-        Ok(client
-            .request(method, endpoint.clone())
-            .header("x-snaptext-device", self.device_id())
-            .header("x-snaptext-timestamp", signed.timestamp_ms)
-            .header("x-snaptext-nonce", signed.nonce)
-            .header("x-snaptext-body-sha256", signed.body_sha256)
-            .header("x-snaptext-signature", signed.signature)
-            .header("x-snaptext-version", env!("CARGO_PKG_VERSION"))
-            .header("x-snaptext-platform", std::env::consts::OS)
-            .header(
-                "x-snaptext-system-version",
-                crate::translate::system_version(),
-            ))
+    /// 为一次云操作创建签名状态，重试沿用相同的设备与目标地址。
+    pub(crate) fn request_auth<'a>(&'a self, endpoint: &'a Url) -> CloudRequestAuth<'a> {
+        CloudRequestAuth {
+            identity: self,
+            endpoint,
+            correction: None,
+        }
     }
 
+    /// 按当前服务的时间签署单条 JSON 请求。
     pub fn sign_json_request(
         &self,
         method: &str,
         url: &Url,
         body: &[u8],
     ) -> Result<SignedCloudRequest> {
-        let timestamp_ms = unix_timestamp_millis().to_string();
-        let nonce = random_nonce()?;
-        self.sign_json_request_with_parts(method, url, body, timestamp_ms, nonce)
+        self.request_auth(url).sign(method, body)
     }
 
+    /// 按服务端协议拼接规范请求并签名。
     fn sign_json_request_with_parts(
         &self,
         method: &str,
@@ -256,13 +396,6 @@ fn random_nonce() -> Result<String> {
     Ok(general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn unix_timestamp_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
 #[cfg(unix)]
 fn write_secret_file(path: &Path, content: &[u8]) -> Result<()> {
     use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
@@ -301,6 +434,29 @@ mod tests {
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
     use super::*;
+
+    /// 并发请求逆序完成时采用较新的校时结果，其他端口仍使用本机时间。
+    #[test]
+    fn latest_verified_cloud_time_is_scoped_to_origin() {
+        let identity = CloudDeviceIdentity::generate("clock-test".into()).expect("identity");
+        let endpoint = Url::parse("https://clock.example.com/v1/translate").unwrap();
+        let other = Url::parse("https://clock.example.com:8443/v1/translate").unwrap();
+        let newer = CloudTime {
+            server_time: UNIX_EPOCH + Duration::from_secs(1_710_000_000),
+            received_at: Instant::now(),
+        };
+        let older = CloudTime {
+            server_time: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            received_at: newer.received_at - Duration::from_secs(1),
+        };
+        newer.remember(endpoint.origin());
+        older.remember(endpoint.origin());
+
+        let signed_at = identity.request_auth(&endpoint).signing_time();
+        assert!(signed_at.duration_since(newer.server_time).unwrap() < Duration::from_secs(10));
+        let local = SystemTime::now();
+        assert!(identity.request_auth(&other).signing_time() >= local);
+    }
 
     #[test]
     fn generated_identity_uses_valid_config_device_id() {

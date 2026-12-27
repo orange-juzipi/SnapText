@@ -69,12 +69,14 @@ impl CloudOcrEngine {
             .map_err(|_| Error::Ocr("无法准备识别图片".into()))??;
         let endpoint = join_cloud_url(&self.config.endpoint, "v1/ocr")?;
         let identity = CloudDeviceIdentity::load_or_create(&self.config)?;
-        for register_again in [false, true] {
-            ensure_snaptext_cloud_registered(&self.config, &self.client, &identity, register_again)
-                .await
-                .map_err(|e| Error::Ocr(format!("云端 OCR 设备注册失败：{e}")))?;
-            let response = identity
-                .signed_request(&self.client, Method::POST, &endpoint, &body)?
+        ensure_snaptext_cloud_registered(&self.config, &self.client, &identity, false)
+            .await
+            .map_err(|e| Error::Ocr(format!("云端 OCR 设备注册失败：{e}")))?;
+        let mut auth = identity.request_auth(&endpoint);
+        let mut registered_again = false;
+        loop {
+            let response = auth
+                .signed_request(&self.client, Method::POST, &body)?
                 .header("content-type", &content_type)
                 .body(body.clone())
                 .send()
@@ -86,6 +88,7 @@ impl CloudOcrEngine {
                         Error::Ocr("无法连接云端 OCR，请检查网络连接".into())
                     }
                 })?;
+            let time = auth.observe_response(&response);
             let status = response.status();
             if status.is_success() {
                 let result: CloudOcrResponse = response
@@ -105,8 +108,19 @@ impl CloudOcrEngine {
             }
             let error: serde_json::Value = response.json().await.unwrap_or_default();
             let code = error.pointer("/error/code").and_then(|v| v.as_str());
+            if auth
+                .retry_expired_signature(code, time)
+                .map_err(Error::Ocr)?
+            {
+                continue;
+            }
             match code {
-                Some("device_not_registered") if !register_again => continue,
+                Some("device_not_registered") if !registered_again => {
+                    registered_again = true;
+                    ensure_snaptext_cloud_registered(&self.config, &self.client, &identity, true)
+                        .await
+                        .map_err(|e| Error::Ocr(format!("云端 OCR 设备注册失败：{e}")))?;
+                }
                 Some("ocr_provider_disabled" | "ocr_provider_unavailable") => {
                     return Err(Error::Ocr("云端 OCR 服务暂不可用".into()));
                 }
@@ -128,7 +142,6 @@ impl CloudOcrEngine {
                 }
             }
         }
-        Err(Error::Ocr("云端 OCR 设备认证失败".into()))
     }
 }
 

@@ -201,7 +201,7 @@ pub async fn synthesize(
         if !terminal { Err(Error::Speech("语音流提前中断，请重试".into()))?; }
     }))
 }
-/// 共用本地设备身份签名，仅在服务端确认未注册时重新注册一次。
+/// 只有云端明确拒绝认证时才重新签名，避免语音合成重复计费。
 async fn send_signed(
     config: &SnapTextCloudConfig,
     method: reqwest::Method,
@@ -219,11 +219,12 @@ async fn send_signed(
     .await
     .map_err(|_| Error::Speech("云设备注册超时".into()))??;
     let endpoint = join_cloud_url(&config.endpoint, path)?;
-    for attempt in 0..2 {
+    let mut auth = identity.request_auth(&endpoint);
+    let mut registered_again = false;
+    loop {
         let response = tokio::time::timeout(
             Duration::from_secs(125),
-            identity
-                .signed_request(client, method.clone(), &endpoint, &body)?
+            auth.signed_request(client, method.clone(), &body)?
                 .header("content-type", "application/json")
                 .body(body.clone())
                 .send(),
@@ -231,16 +232,22 @@ async fn send_signed(
         .await
         .map_err(|_| Error::Speech("云端语音请求超时".into()))?
         .map_err(|_| Error::Speech("无法连接云端语音服务".into()))?;
+        let time = auth.observe_response(&response);
         if response.status().is_success() {
             return Ok(response);
         }
         let status = response.status().as_u16();
         let value: serde_json::Value =
             serde_json::from_slice(&bounded_body(response).await?).unwrap_or_default();
-        if attempt == 0
-            && value.pointer("/error/code").and_then(|v| v.as_str())
-                == Some("device_not_registered")
+        let code = value.pointer("/error/code").and_then(|v| v.as_str());
+        if auth
+            .retry_expired_signature(code, time)
+            .map_err(Error::Speech)?
         {
+            continue;
+        }
+        if code == Some("device_not_registered") && !registered_again {
+            registered_again = true;
             tokio::time::timeout(
                 Duration::from_secs(20),
                 ensure_snaptext_cloud_registered(config, client, &identity, true),
@@ -257,7 +264,6 @@ async fn send_signed(
                 .unwrap_or_else(|| format!("云端语音请求失败（HTTP {status}）")),
         ));
     }
-    Err(Error::Speech("云端语音设备认证失败".into()))
 }
 /// 小型 JSON 响应保持上限，避免把代理错误页或过大响应传入 UI。
 async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
