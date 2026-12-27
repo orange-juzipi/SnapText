@@ -300,7 +300,7 @@ const zhCN = {
   diagnostics: "诊断",
   permissionStatus: "系统权限",
   diagnosticsScreenRecording: "屏幕录制",
-  diagnosticsAccessibility: "辅助功能",
+  diagnosticsAccessibility: "划词权限",
   diagnosticsMicrophone: "麦克风",
   openSystemSettings: "打开系统设置",
 };
@@ -596,7 +596,7 @@ const en: Labels = {
   diagnostics: "Diagnostics",
   permissionStatus: "System permissions",
   diagnosticsScreenRecording: "Screen recording",
-  diagnosticsAccessibility: "Accessibility",
+  diagnosticsAccessibility: "Text selection",
   diagnosticsMicrophone: "Microphone",
   openSystemSettings: "Open system settings",
 };

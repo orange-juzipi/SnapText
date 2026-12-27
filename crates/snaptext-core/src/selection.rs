@@ -60,14 +60,25 @@ impl SelectionWatcher {
         Ok(Self)
     }
 
+    /// 静默读取当前选区，供无需弹出系统授权窗口的调用方使用。
     pub async fn current_selection(&self) -> Result<Option<SelectionEvent>> {
         current_selection_impl()
     }
+
+    /// 用户主动触发划词时，针对同一个前台应用请求权限并读取选区。
+    pub async fn current_selection_with_prompt(&self) -> Result<Option<SelectionEvent>> {
+        #[cfg(target_os = "macos")]
+        return macos::current_selection(true);
+
+        #[cfg(not(target_os = "macos"))]
+        self.current_selection().await
+    }
 }
 
+/// macOS 的常规读取只检查授权状态。
 #[cfg(target_os = "macos")]
 fn current_selection_impl() -> Result<Option<SelectionEvent>> {
-    macos::current_selection()
+    macos::current_selection(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -243,6 +254,7 @@ mod macos {
     use core_foundation::{
         base::{CFType, TCFType},
         boolean::CFBoolean,
+        bundle::{CFBundle, CFBundleGetDataPointerForName},
         dictionary::CFDictionary,
         string::CFString,
     };
@@ -268,6 +280,7 @@ mod macos {
     type Boolean = u8;
 
     const K_AX_ERROR_SUCCESS: AXError = 0;
+    const K_AX_ERROR_API_DISABLED: AXError = -25211;
     const K_AX_ERROR_NO_VALUE: AXError = -25212;
     const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: AXError = -25205;
     const K_AX_VALUE_TYPE_CF_RANGE: u32 = 4;
@@ -287,7 +300,8 @@ mod macos {
     const CLIPBOARD_COPY_POLL_COUNT: usize = 15;
     const HOTKEY_MODIFIER_RELEASE_SETTLE_MS: u64 = 40;
     const HOTKEY_MODIFIER_RELEASE_ATTEMPTS: usize = 30;
-    const AX_TRUSTED_CHECK_OPTION_PROMPT: &str = "AXTrustedCheckOptionPrompt";
+    const ACCESSIBILITY_PERMISSION_REQUIRED: &str =
+        "Accessibility permission is required before reading selected text";
     const KEY_CODE_C: CGKeyCode = 8;
 
     enum AccessibilitySelection {
@@ -301,6 +315,9 @@ mod macos {
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
+        /// 指示系统是否在缺少授权时提示用户。
+        static kAXTrustedCheckOptionPrompt: CFStringRef;
+        /// 检查当前进程能否访问指定应用，授权提示由系统异步显示。
         fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> Boolean;
         /// 为指定进程创建辅助功能对象。
         fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
@@ -330,15 +347,13 @@ mod macos {
         fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
     }
 
-    /// 先识别空选区，再从仍处于前台的应用提取选中文本。
-    pub fn current_selection() -> Result<Option<SelectionEvent>> {
-        ensure_accessibility_permission(false)?;
+    /// 先固定划词的目标应用，避免系统授权弹窗改变前台应用后读到其他选区。
+    pub fn current_selection(prompt: bool) -> Result<Option<SelectionEvent>> {
         let Some(application) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
             return Ok(None);
         };
-        let app_bundle_id = application
-            .bundleIdentifier()
-            .map(|identifier| identifier.to_string());
+        let app_bundle_id = application_bundle_id(&application);
+        ensure_accessibility_permission(app_bundle_id.as_deref(), prompt)?;
         let accessibility_selection =
             current_accessibility_selection(application.processIdentifier(), app_bundle_id.clone());
 
@@ -347,13 +362,17 @@ mod macos {
         })
     }
 
-    /// 已确认空选区时跳过复制，其余情况优先采用剪贴板文本。
+    /// 授权可在检查后被撤回，目标拒绝访问或明确没有选区时均跳过复制。
     fn selection_with_clipboard_fallback(
         accessibility_selection: Result<AccessibilitySelection>,
         read_clipboard_selection: impl FnOnce() -> Result<Option<SelectionEvent>>,
     ) -> Result<Option<SelectionEvent>> {
-        if matches!(accessibility_selection, Ok(AccessibilitySelection::Empty)) {
-            return Ok(None);
+        match accessibility_selection {
+            Ok(AccessibilitySelection::Empty) => return Ok(None),
+            Err(Error::Selection(reason)) if reason == ACCESSIBILITY_PERMISSION_REQUIRED => {
+                return Err(Error::Selection(reason));
+            }
+            _ => {}
         }
         if let Some(event) = read_clipboard_selection()? {
             return Ok(Some(event));
@@ -365,31 +384,79 @@ mod macos {
         }
     }
 
+    /// 获取用于系统授权和选区来源记录的应用标识符。
+    fn application_bundle_id(application: &NSRunningApplication) -> Option<String> {
+        application
+            .bundleIdentifier()
+            .map(|identifier| identifier.to_string())
+            .filter(|identifier| !identifier.is_empty())
+    }
+
+    /// 独立检查权限时，按当前前台应用确定授权范围。
+    fn check_frontmost_permission(prompt: bool) -> Result<()> {
+        let bundle_id = NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .as_deref()
+            .and_then(application_bundle_id);
+        ensure_accessibility_permission(bundle_id.as_deref(), prompt)
+    }
+
+    /// 静默检查当前应用的划词权限。
     pub fn selection_permission_status() -> &'static str {
-        if is_accessibility_trusted() {
+        if check_frontmost_permission(false).is_ok() {
             "authorized"
         } else {
             "requires_accessibility_permission"
         }
     }
 
+    /// 独立请求权限的调用方同样只针对当前前台应用。
     pub fn ensure_selection_permission() -> Result<()> {
-        ensure_accessibility_permission(true)
+        check_frontmost_permission(true)
     }
 
-    fn ensure_accessibility_permission(prompt: bool) -> Result<()> {
-        if is_accessibility_trusted() {
+    /// 按需读取 macOS 27.3 引入的常量，使旧系统和旧 SDK 仍可加载程序。
+    fn accessibility_target_key() -> Option<CFString> {
+        let framework =
+            CFBundle::bundle_with_identifier(CFString::new("com.apple.ApplicationServices"))?;
+        let symbol = CFString::new("kAXTrustedCheckOptionTargetBundleIdentifier");
+        // 该符号指向系统持有的 CFStringRef，旧版框架找不到符号时返回空指针。
+        let address = unsafe {
+            CFBundleGetDataPointerForName(
+                framework.as_concrete_TypeRef(),
+                symbol.as_concrete_TypeRef(),
+            )
+        };
+        let key = unsafe { address.cast::<CFStringRef>().as_ref() }?;
+        Some(unsafe { CFString::wrap_under_get_rule(*key) })
+    }
+
+    /// 支持按应用授权时若缺少目标，只静默检查，避免请求整台 Mac 的控制权。
+    fn accessibility_options(
+        target_key: Option<CFString>,
+        bundle_id: Option<&str>,
+        prompt: bool,
+    ) -> CFDictionary<CFString, CFType> {
+        let prompt = prompt && (target_key.is_none() || bundle_id.is_some());
+        let prompt_key = unsafe { CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt) };
+        let mut options = vec![(prompt_key, CFBoolean::from(prompt).into_CFType())];
+        if let Some((key, identifier)) = target_key.zip(bundle_id) {
+            options.push((key, CFString::new(identifier).into_CFType()));
+        }
+        CFDictionary::from_CFType_pairs(&options)
+    }
+
+    /// 每次划词重新检查授权，异步授权完成后可直接重试。
+    fn ensure_accessibility_permission(bundle_id: Option<&str>, prompt: bool) -> Result<()> {
+        // 系统的目标应用列表会禁用发起请求的应用自身。
+        let own_bundle = application_bundle_id(&NSRunningApplication::currentApplication());
+        let target = bundle_id.filter(|id| Some(*id) != own_bundle.as_deref());
+        let options = accessibility_options(accessibility_target_key(), target, prompt);
+        if unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) } != 0 {
             return Ok(());
         }
-        if prompt {
-            let prompt_key = CFString::new(AX_TRUSTED_CHECK_OPTION_PROMPT);
-            let prompt_value = CFBoolean::true_value();
-            let options = CFDictionary::from_CFType_pairs(&[(prompt_key, prompt_value)]);
-            unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
-        }
-
         Err(Error::Selection(
-            "Accessibility permission is required before reading selected text".to_owned(),
+            ACCESSIBILITY_PERMISSION_REQUIRED.to_owned(),
         ))
     }
 
@@ -591,14 +658,15 @@ mod macos {
         }
     }
 
-    fn is_accessibility_trusted() -> bool {
-        (unsafe { AXIsProcessTrustedWithOptions(ptr::null()) }) != 0
-    }
-
     /// 在指定对象上限时查询属性，接管系统返回的 Core Foundation 对象。
     fn copy_attribute_value(element: AXUIElementRef, attribute: &str) -> Result<Option<CFType>> {
         let status =
             unsafe { AXUIElementSetMessagingTimeout(element, AX_MESSAGING_TIMEOUT_SECONDS) };
+        if status == K_AX_ERROR_API_DISABLED {
+            return Err(Error::Selection(
+                ACCESSIBILITY_PERMISSION_REQUIRED.to_owned(),
+            ));
+        }
         if status != K_AX_ERROR_SUCCESS {
             return Err(Error::Selection(format!(
                 "failed to set macOS Accessibility timeout with AXError {status}"
@@ -619,6 +687,9 @@ mod macos {
                 Ok(Some(unsafe { CFType::wrap_under_create_rule(value) }))
             }
             K_AX_ERROR_NO_VALUE | K_AX_ERROR_ATTRIBUTE_UNSUPPORTED => Ok(None),
+            K_AX_ERROR_API_DISABLED => Err(Error::Selection(
+                ACCESSIBILITY_PERMISSION_REQUIRED.to_owned(),
+            )),
             _ => Err(Error::Selection(format!(
                 "macOS Accessibility query failed with AXError {status}"
             ))),
@@ -638,6 +709,46 @@ mod macos {
         unsafe extern "C" {
             /// 将测试用的范围包装成系统辅助功能属性值。
             fn AXValueCreate(value_type: u32, value: *const core::ffi::c_void) -> CFTypeRef;
+        }
+
+        /// 只检查系统提供的选项键和参数，测试过程不触发系统授权弹窗。
+        #[test]
+        fn selection_permission_targets_the_source_app_when_supported() {
+            let target_key = accessibility_target_key();
+            if objc2::available!(macos = 27.3) {
+                assert!(target_key.is_some());
+            }
+            let key = target_key.unwrap_or_else(|| CFString::new("test-target"));
+            let source = "com.example.editor";
+            let prompt_key = unsafe { CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt) };
+            for prompt in [false, true] {
+                let options = accessibility_options(Some(key.clone()), Some(source), prompt);
+                assert_eq!(*options.get(&key), CFString::new(source).as_CFType());
+                assert_eq!(
+                    *options.get(&prompt_key),
+                    CFBoolean::from(prompt).as_CFType()
+                );
+            }
+            let missing = accessibility_options(Some(key), None, true);
+            assert_eq!(
+                *missing.get(&prompt_key),
+                CFBoolean::false_value().as_CFType()
+            );
+            let legacy = accessibility_options(None, Some(source), true);
+            assert_eq!(legacy.len(), 1);
+            assert_eq!(*legacy.get(prompt_key), CFBoolean::true_value().as_CFType());
+        }
+
+        /// 目标应用拒绝读取后须直接报告权限错误，避免继续向它发送复制快捷键。
+        #[test]
+        fn denied_access_skips_clipboard_probe() {
+            let denied = Error::Selection(ACCESSIBILITY_PERMISSION_REQUIRED.to_owned());
+            let result = selection_with_clipboard_fallback(Err(denied), || {
+                panic!("denied access must not probe the clipboard");
+            });
+            assert!(
+                matches!(result, Err(Error::Selection(reason)) if reason == ACCESSIBILITY_PERMISSION_REQUIRED)
+            );
         }
 
         /// 已确认空选区时应立即返回，避免触发剪贴板等待。

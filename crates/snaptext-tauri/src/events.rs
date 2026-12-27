@@ -199,10 +199,24 @@ pub(crate) fn emit_selection_failure(app: &AppHandle, error: &Error) {
     }
 }
 
+/// 新版 macOS 先选控制方，再选允许它读取文字的应用。
+pub(crate) fn selection_permission_message(per_app: bool) -> &'static str {
+    if per_app {
+        "在「系统设置 → 隐私与安全 → 系统与 App 保护覆盖」中添加或打开 SnapText。选取可控制的 App 时，请选中文字所在的应用（如 Safari），然后重试划词。"
+    } else {
+        "请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 SnapText，然后重试划词。"
+    }
+}
+
+/// 区分系统权限、空选区和文本解码错误，提示对应的恢复步骤。
 pub(crate) fn selection_failure_message(error: &Error) -> String {
     let message = error.to_string();
     if message.contains("Accessibility permission is required") {
-        return "需要先授权系统辅助功能权限。请在系统设置 -> 隐私与安全性 -> 辅助功能 中允许 SnapText，然后重新使用划词。".to_owned();
+        #[cfg(target_os = "macos")]
+        let per_app = objc2::available!(macos = 27.3);
+        #[cfg(not(target_os = "macos"))]
+        let per_app = false;
+        return selection_permission_message(per_app).to_owned();
     }
     if message.contains("no selected text is available") {
         return "未读取到选中文本，请先选中文本后再使用划词。".to_owned();

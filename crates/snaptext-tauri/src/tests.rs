@@ -222,19 +222,30 @@ fn selection_text_payload_normalizes_selected_text() {
     assert_eq!(payload.app_bundle_id.as_deref(), Some("com.example.editor"));
 }
 
+/// 两套系统授权界面都要明确指出应在哪一步选择 SnapText。
+#[test]
+fn selection_permission_guidance_matches_the_system_picker() {
+    let per_app = events::selection_permission_message(true);
+    assert!(per_app.contains("系统与 App 保护覆盖"));
+    assert!(per_app.contains("文字所在的应用"));
+    assert!(events::selection_permission_message(false).contains("辅助功能"));
+}
+
+/// 缺少权限与没有选中文字应提供不同的操作提示。
 #[test]
 fn selection_failure_message_separates_permission_and_empty_selection() {
     let permission_message = selection_failure_message(&Error::Selection(
         "Accessibility permission is required before reading selected text".to_owned(),
     ));
-    assert!(permission_message.contains("授权系统辅助功能权限"));
+    assert!(permission_message.contains("系统设置"));
+    assert!(permission_message.contains("SnapText"));
     assert!(!permission_message.contains("未读取到选中文本"));
 
     let empty_message = selection_failure_message(&Error::Selection(
         "no selected text is available".to_owned(),
     ));
     assert!(empty_message.contains("请先选中文本"));
-    assert!(!empty_message.contains("辅助功能权限"));
+    assert!(!empty_message.contains("系统设置"));
 }
 
 #[tokio::test]

@@ -1,6 +1,4 @@
 use image::DynamicImage;
-#[cfg(not(test))]
-use snaptext_core::selection::ensure_selection_permission;
 use snaptext_core::{
     Error, Result,
     config::{AppConfig, Lang},
@@ -1150,10 +1148,10 @@ async fn translate_current_selection_inner(state: &AppState) -> Result<HistoryRe
     translate_optional_selection_inner(state, state.selection.current_selection().await?).await
 }
 
+/// 划词快捷键触发一次针对目标应用的授权检查和选区读取。
 #[cfg(not(test))]
 async fn current_selection_text_inner(state: &AppState) -> Result<SelectionTextPayload> {
-    ensure_selection_permission()?;
-    selection_text_payload_from_optional(state.selection.current_selection().await?)
+    selection_text_payload_from_optional(state.selection.current_selection_with_prompt().await?)
 }
 
 fn selection_text_payload_from_optional(
