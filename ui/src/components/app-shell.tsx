@@ -1,9 +1,8 @@
 import * as Popover from "@radix-ui/react-popover";
 import { Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
-import { useQueryClient } from "@tanstack/react-query";
 import { ChevronRight, History, Keyboard, PanelsTopLeft, ScanText, Settings2 } from "lucide-react";
 import { useCallback, useEffect, useRef } from "react";
-import { useConfigQuery, useUpdateConfigMutation } from "@/lib/queries";
+import { useConfigQuery, useConfirmTranslation, useUpdateConfigMutation } from "@/lib/queries";
 import { labelsForLanguage } from "@/lib/labels";
 import {
   AUTO_SOURCE_LANG,
@@ -14,7 +13,7 @@ import {
 import { errorMessage } from "@/lib/errors";
 import { formatShortcutForPlatform } from "@/lib/shortcut";
 import { visibleProvider } from "@/lib/translation-provider";
-import { publishResultSnapshot, translateText } from "@/lib/api";
+import { translateText } from "@/lib/api";
 import { runTranslationTask } from "@/lib/translation-task";
 import { isCurrentOcrSession, type OcrSession } from "@/lib/ocr-session";
 import { TabsLink, TabsNav } from "@/components/ui/tabs";
@@ -33,13 +32,13 @@ import type {
 
 /** 协调页面导航和原生 OCR、划词事件，保持异步翻译的唯一所有权。 */
 export function AppShell() {
-  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const configQuery = useConfigQuery();
   const updateConfig = useUpdateConfigMutation();
   const labels = labelsForLanguage(configQuery.data?.ui.language);
   const workspace = useWorkspaceState();
+  const confirmTranslation = useConfirmTranslation(workspace.showError);
   const pendingOcrRef = useRef<OcrSession | null>(null);
   const liveContextRef = useRef({ pathname, labels, sourceLang: workspace.sourceLang, targetLang: workspace.targetLang });
   liveContextRef.current = { pathname, labels, sourceLang: workspace.sourceLang, targetLang: workspace.targetLang };
@@ -53,11 +52,20 @@ export function AppShell() {
     setStatus,
     setTranslating,
     beginTranslation,
+    requestAutoTranslation,
     isTranslationCurrent,
     finishTranslation,
     cancelTranslation,
     showError,
   } = workspace;
+
+  // 开关可在设置页和工作台更改，返回工作台时仅处理新开启的自动翻译。
+  const autoTranslateEnabled = configQuery.data?.ui.auto_translate;
+  const previousAutoTranslateEnabled = useRef(autoTranslateEnabled);
+  useEffect(() => {
+    if (previousAutoTranslateEnabled.current === false && autoTranslateEnabled) requestAutoTranslation();
+    previousAutoTranslateEnabled.current = autoTranslateEnabled;
+  }, [autoTranslateEnabled, requestAutoTranslation]);
 
   /** 原生流程跳回首页时不重建监听器，也不使刚发出的翻译失效。 */
   const ensureWorkspaceRoute = useCallback(() => {
@@ -135,18 +143,18 @@ export function AppShell() {
       setStatus(liveContextRef.current.labels.selectionTextExtracted);
       const { sourceLang, targetLang } = liveContextRef.current;
       const runId = beginTranslation();
+      const requestId = crypto.randomUUID();
       void runTranslationTask({
         id: runId,
         isCurrent: (id) => !disposed && isTranslationCurrent(id),
         run: () => translateText(sourceText, resolveTargetLang(sourceText, targetLang), resolveSourceLang(sourceText, sourceLang) ?? AUTO_SOURCE_LANG, {
           source: "selection",
-          requestId: crypto.randomUUID(),
+          requestId,
         }),
         apply: (record) => {
           setResultSnapshot(record);
-          void publishResultSnapshot(record).catch(() => undefined);
+          confirmTranslation(record, requestId);
           setStatus(liveContextRef.current.labels.textTranslated);
-          void queryClient.invalidateQueries({ queryKey: ["history"], exact: false });
         },
         fail: (error) => showError(errorMessage(error)),
         finish: () => finishTranslation(runId),
@@ -197,19 +205,19 @@ export function AppShell() {
       }
       const { sourceLang, targetLang } = liveContextRef.current;
       const runId = beginTranslation();
+      const requestId = crypto.randomUUID();
       void runTranslationTask({
         id: runId,
         isCurrent: (id) => !disposed && isTranslationCurrent(id),
         run: () => translateText(sourceText, resolveTargetLang(sourceText, targetLang), resolveSourceLang(sourceText, sourceLang) ?? AUTO_SOURCE_LANG, {
           source: "screenshot",
           textLines: event.payload.result.text_lines,
-          requestId: crypto.randomUUID(),
+          requestId,
         }),
         apply: (record) => {
           setResultSnapshot(record);
-          void publishResultSnapshot(record).catch(() => undefined);
+          confirmTranslation(record, requestId);
           setStatus(liveContextRef.current.labels.regionTranslated);
-          void queryClient.invalidateQueries({ queryKey: ["history"], exact: false });
         },
         fail: (error) => showError(errorMessage(error)),
         finish: () => finishTranslation(runId),
@@ -231,7 +239,7 @@ export function AppShell() {
     finishTranslation,
     cancelTranslation,
     ensureWorkspaceRoute,
-    queryClient,
+    confirmTranslation,
     setPinned,
     setOcrTextInput,
     setOcrLoading,

@@ -9,9 +9,16 @@ use snaptext_core::ocr::{OcrEngine, aggregate_text};
 const MODEL_DIR_ENV: &str = "SNAPTEXT_OCR_MODEL_DIR";
 const SMOKE_TEXT: &str = "SNAPTEXT";
 
+/// 直接运行测试时也要确保验证的是 Paddle，而非 macOS 默认的 Vision。
 #[tokio::test]
-#[ignore = "requires real PP-OCRv6 ONNX files; run with SNAPTEXT_OCR_MODEL_DIR=models SNAPTEXT_OCR_ENGINE=paddle"]
+#[ignore = "requires real PP-OCRv6 ONNX files; run python3 scripts/verify_ocr_models.py"]
 async fn pp_ocrv6_fixture_smoke_test_outputs_text() {
+    #[cfg(target_os = "macos")]
+    assert!(
+        std::env::var(snaptext_core::ocr::OCR_ENGINE_ENV)
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("paddle")),
+        "set SNAPTEXT_OCR_ENGINE=paddle or run python3 scripts/verify_ocr_models.py"
+    );
     let model_dir = std::env::var_os(MODEL_DIR_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("models"));

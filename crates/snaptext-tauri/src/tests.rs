@@ -943,11 +943,81 @@ fn image_translation_honors_explicit_languages() {
     assert!(automatic.source.is_none());
 }
 
-/// 受控请求必须等前端确认，旧式原生调用仍保留既有结果事件。
+/// 取消和过期的响应无历史副作用，工作区确认后才保存，且重复确认只写一次。
+#[tokio::test]
+async fn controlled_translations_wait_for_workspace_confirmation() {
+    let state = AppState::new(
+        AppConfig::default(),
+        HistoryStore::in_memory().expect("history"),
+    )
+    .expect("state");
+    set_fake_translated_text(&state, "苹果");
+    let cancelled = prepare_text_translation(
+        &state,
+        "apple".into(),
+        HistorySource::Text,
+        Some("zh_cn".into()),
+        None,
+        Vec::new(),
+    )
+    .await
+    .expect("pending translation");
+    assert!(
+        save_uncontrolled_translation(&state, &cancelled, Some("cancelled"))
+            .unwrap()
+            .is_none()
+    );
+    let image = TranslationResult {
+        source: HistorySource::Image,
+        source_text: "banana".into(),
+        translated_text: "香蕉".into(),
+        target_lang: "zh_cn".into(),
+        dictionary_entries: Vec::new(),
+        text_lines: vec![TextLine {
+            text: "banana".into(),
+            bbox: snaptext_core::ocr::BBox {
+                x: 1,
+                y: 2,
+                width: 45,
+                height: 12,
+            },
+            confidence: 0.8,
+        }],
+    };
+    assert!(
+        save_uncontrolled_translation(&state, &image, Some("accepted"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(state.history.lock().unwrap().recent(10).unwrap().is_empty());
+    let first = save_translation(&state, &image, Some("accepted")).unwrap();
+    let retry = save_translation(&state, &image, Some("accepted")).unwrap();
+    assert_eq!(first, retry);
+    assert_eq!(first.text_lines, image.text_lines);
+    assert_eq!(
+        state.history.lock().unwrap().recent(10).unwrap(),
+        vec![first]
+    );
+    let immediate = save_uncontrolled_translation(&state, &cancelled, None)
+        .unwrap()
+        .expect("legacy request");
+    assert_eq!(immediate.source_text, "apple");
+    assert_eq!(state.history.lock().unwrap().recent(10).unwrap().len(), 2);
+}
+
+/// 新版的待确认响应不携带虚构历史编号，旧版固钉窗口快照可省略 OCR 行。
 #[test]
-fn controlled_translation_never_publishes_automatically() {
-    assert!(!should_publish_translation(Some("request-1")));
-    assert!(should_publish_translation(None));
+fn pending_translations_and_legacy_snapshots_are_compatible() {
+    let legacy = serde_json::json!({
+        "source": "text", "source_text": "hello", "translated_text": "你好", "target_lang": "zh_cn"
+    });
+    let result: TranslationResult = serde_json::from_value(legacy).expect("legacy snapshot");
+    assert!(result.text_lines.is_empty());
+    let pending =
+        serde_json::to_value(TextTranslationResponse::Pending(result)).expect("pending response");
+    assert!(pending.get("id").is_none());
+    assert_eq!(pending["translated_text"], "你好");
+    assert_eq!(pending["text_lines"], serde_json::json!([]));
 }
 
 /// 开始、失败、成功事件都应携带同一个截图会话，失败必须保留错误详情。

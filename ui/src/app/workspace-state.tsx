@@ -58,6 +58,10 @@ type WorkspaceState = {
   setTranslating: (value: boolean) => void;
   /** 开始新的翻译并使主页面和原生事件的先前请求失效。 */
   beginTranslation: () => number;
+  /** 尚待自动翻译的输入代次，任务开始或取消后清空，跨页面保留。 */
+  autoTranslationId: number | null;
+  /** 重新开启自动翻译时允许处理当前输入。 */
+  requestAutoTranslation: () => void;
   /** 判断返回结果是否仍属于当前输入与语言设置。 */
   isTranslationCurrent: (id: number) => boolean;
   /** 仅允许当前请求结束自己的加载状态。 */
@@ -149,6 +153,12 @@ export function WorkspaceStateProvider({ children }: {
   /** 共享工作区状态的子组件。 */
   children: ReactNode;
 }) {
+  const value = useWorkspaceController();
+  return <WorkspaceStateContext.Provider value={value}>{children}</WorkspaceStateContext.Provider>;
+}
+
+/** 在工作区容器中维护输入、翻译结果和异步任务，路由切换时保留同一个实例。 */
+export function useWorkspaceController(): WorkspaceState {
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot>(emptySnapshot);
   const [textInput, setTextInputState] = useState("");
   const [ocrLoading, setOcrLoading] = useState(false);
@@ -160,6 +170,7 @@ export function WorkspaceStateProvider({ children }: {
   const [status, setStatus] = useState("就绪");
   const [toasts, setToasts] = useState<AppToast[]>([]);
   const translationEpochRef = useRef(0);
+  const [autoTranslationId, setAutoTranslationId] = useState<number | null>(null);
   // 同步保存输入与语言，支持同一渲染周期内判断值是否实际变化。
   const currentInputRef = useRef({
     /** 当前输入框原文。 */
@@ -174,9 +185,15 @@ export function WorkspaceStateProvider({ children }: {
   /** 同步抢占请求所有权，避免旧请求在 React 下一次渲染前写入。 */
   const beginTranslation = useCallback(() => {
     const id = ++translationEpochRef.current;
+    setAutoTranslationId(null);
     setOcrLoading(false);
     setTranslating(true);
     return id;
+  }, []);
+
+  /** 记录待翻译的输入，页面挂载本身不会使已取消的请求重新排队。 */
+  const requestAutoTranslation = useCallback(() => {
+    if (currentInputRef.current.text.trim()) setAutoTranslationId(translationEpochRef.current);
   }, []);
 
   /** 校验成功、失败和 finally 回调的请求代次。 */
@@ -193,6 +210,7 @@ export function WorkspaceStateProvider({ children }: {
   /** 内容被用户修改或替换后，旧翻译的结果和错误均不再有效。 */
   const cancelTranslation = useCallback(() => {
     translationEpochRef.current += 1;
+    setAutoTranslationId(null);
     setOcrLoading(false);
     setTranslating(false);
   }, []);
@@ -219,41 +237,48 @@ export function WorkspaceStateProvider({ children }: {
     showToast(title, message, "destructive");
   }, [showToast]);
 
+  /** 原文或语言一旦改变，同时清除旧译文、词典和可操作的请求。 */
+  const invalidateTranslation = useCallback((editedText?: string) => {
+    cancelTranslation();
+    requestAutoTranslation();
+    setLastRequest(null);
+    setSnapshot((current) => {
+      if (editedText !== undefined && !editedText.trim()) return emptySnapshot;
+      // 校对需要原有 OCR 行。编辑后仍可查看，坐标匹配由 translationContext 判断。
+      return {
+        ...current,
+        result: "",
+        targetLang: "",
+        dictionaryEntries: [],
+        requiresReview: editedText === undefined && current.requiresReview,
+      };
+    });
+  }, [cancelTranslation, requestAutoTranslation]);
+
   /** 修改源语言时立即废弃使用旧设置的翻译请求。 */
   const setSourceLang = useCallback((value: string) => {
     if (value === currentInputRef.current.sourceLang) return;
     currentInputRef.current.sourceLang = value;
-    cancelTranslation();
+    invalidateTranslation();
     setSourceLangState(value);
-  }, [cancelTranslation]);
+  }, [invalidateTranslation]);
 
   /** 规范化目标语言，并使使用旧目标语言的响应失效。 */
   const setTargetLang = useCallback((value: string) => {
     const normalized = normalizeTargetLang(value);
     if (normalized === currentInputRef.current.targetLang) return;
     currentInputRef.current.targetLang = normalized;
-    cancelTranslation();
+    invalidateTranslation();
     setTargetLangState(normalized);
-  }, [cancelTranslation]);
+  }, [invalidateTranslation]);
 
   /** 编辑原文时取消旧翻译，同时按需保留 OCR 复核坐标。 */
   const setTextInput = useCallback((value: string) => {
     if (value === currentInputRef.current.text) return;
     currentInputRef.current.text = value;
-    cancelTranslation();
+    invalidateTranslation(value);
     setTextInputState(value);
-    setSnapshot((current) => {
-      // Keep OCR boxes visible after an edit so the user can still review every flagged line;
-      // the workspace disables coordinate lookup once the aggregate text no longer matches.
-      if (current.sourceText === value && !current.requiresReview) return current;
-      const preserveOcrMetadata = value.trim().length > 0 && !current.result.trim() && current.textLines.length > 0;
-      return {
-        ...current,
-        textLines: preserveOcrMetadata ? current.textLines : [],
-        requiresReview: false,
-      };
-    });
-  }, [cancelTranslation]);
+  }, [invalidateTranslation]);
 
   /** 原子替换当前结果，并结束此前仍在等待的翻译。 */
   const setResultSnapshot = useCallback(
@@ -423,7 +448,7 @@ export function WorkspaceStateProvider({ children }: {
     setPinned(false);
   }, [cancelTranslation]);
 
-  const value = useMemo<WorkspaceState>(
+  return useMemo<WorkspaceState>(
     () => ({
       snapshot,
       textInput,
@@ -445,6 +470,8 @@ export function WorkspaceStateProvider({ children }: {
       setTargetLang,
       setTranslating,
       beginTranslation,
+      autoTranslationId,
+      requestAutoTranslation,
       isTranslationCurrent,
       finishTranslation,
       cancelTranslation,
@@ -461,6 +488,8 @@ export function WorkspaceStateProvider({ children }: {
     }),
     [
       beginTranslation,
+      autoTranslationId,
+      requestAutoTranslation,
       isTranslationCurrent,
       finishTranslation,
       cancelTranslation,
@@ -491,8 +520,6 @@ export function WorkspaceStateProvider({ children }: {
       toasts,
     ],
   );
-
-  return <WorkspaceStateContext.Provider value={value}>{children}</WorkspaceStateContext.Provider>;
 }
 
 /** 从应用容器中读取唯一的工作区状态。 */

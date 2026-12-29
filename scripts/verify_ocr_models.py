@@ -219,6 +219,7 @@ def verify_model_manifest(model_dir: Path, expected_checksums: dict[str, str]) -
 
 
 def main(argv: list[str]) -> int:
+    """校验本地模型文件，并使用指定目录的 Paddle 模型进行识别。"""
     args = parse_args(argv)
     model_dir = args.model_dir
     if (
@@ -245,6 +246,8 @@ def main(argv: list[str]) -> int:
 
     env = os.environ.copy()
     env["SNAPTEXT_OCR_MODEL_DIR"] = str(model_dir)
+    # 即使本机首选 Vision，模型验收也必须加载本次提供的 ONNX 文件。
+    env["SNAPTEXT_OCR_ENGINE"] = "paddle"
     run(
         [
             "cargo",

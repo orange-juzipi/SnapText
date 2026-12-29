@@ -79,7 +79,7 @@ Manifest 的 `files` 对象只允许这四个固定文件名；如果包含额�
 放入真实模型后，可以额外运行固定图片 smoke test：
 
 ```bash
-SNAPTEXT_OCR_MODEL_DIR=models cargo test -p snaptext-core --test ocr_smoke -- --ignored --nocapture
+SNAPTEXT_OCR_ENGINE=paddle SNAPTEXT_OCR_MODEL_DIR="$PWD/models" cargo test -p snaptext-core --test ocr_smoke -- --ignored --nocapture
 ```
 
 该测试会生成一张包含 `SNAPTEXT` 的固定图片，并执行完整 `det -> cls -> rec` OCR 流程。它默认被标记为 `ignored`，因为仓库本身不携带真实模型文件。
@@ -90,7 +90,7 @@ SNAPTEXT_OCR_MODEL_DIR=models cargo test -p snaptext-core --test ocr_smoke -- --
 python3 scripts/verify_ocr_models.py
 ```
 
-该脚本会先检查四个必要文件和非空识别字典，再设置 `SNAPTEXT_OCR_MODEL_DIR` 并运行上面的 ignored smoke test。也可以显式传入模型目录：
+脚本先检查四个必要文件和识别字典，再为测试进程设置 `SNAPTEXT_OCR_ENGINE=paddle` 和模型目录的绝对路径。在 macOS 上也会实际加载 ONNX 模型。可用以下命令指定模型目录。
 
 ```bash
 python3 scripts/verify_ocr_models.py /path/to/pp-ocrv6-models

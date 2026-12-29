@@ -263,8 +263,12 @@ mod macos {
         dictionary::CFDictionaryRef,
         string::CFStringRef,
     };
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSRunningApplication, NSWorkspace};
-    use objc2_foundation::NSString;
+    use objc2::{rc::Retained, runtime::ProtocolObject};
+    use objc2_app_kit::{
+        NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting,
+        NSRunningApplication, NSWorkspace,
+    };
+    use objc2_foundation::NSArray;
 
     use super::{SelectionEvent, looks_like_garbled_selection, selection_event_from_text};
     use crate::{Error, Result};
@@ -307,7 +311,7 @@ mod macos {
     enum AccessibilitySelection {
         /// 聚焦控件明确报告选区为空，只有插入光标。
         Empty,
-        /// 辅助功能返回的可用文本，供剪贴板未读到文本时使用。
+        /// 已通过乱码检查的原生选区，可直接使用。
         Text(SelectionEvent),
         /// 聚焦控件没有提供可用的选区信息。
         Unavailable,
@@ -362,25 +366,23 @@ mod macos {
         })
     }
 
-    /// 授权可在检查后被撤回，目标拒绝访问或明确没有选区时均跳过复制。
+    /// 优先使用有效的辅助功能选区，仅在控件未提供文本时尝试复制。
     fn selection_with_clipboard_fallback(
         accessibility_selection: Result<AccessibilitySelection>,
         read_clipboard_selection: impl FnOnce() -> Result<Option<SelectionEvent>>,
     ) -> Result<Option<SelectionEvent>> {
         match accessibility_selection {
-            Ok(AccessibilitySelection::Empty) => return Ok(None),
+            Ok(AccessibilitySelection::Text(event)) => Ok(Some(event)),
+            Ok(AccessibilitySelection::Empty) => Ok(None),
+            Ok(AccessibilitySelection::Unavailable) => read_clipboard_selection(),
             Err(Error::Selection(reason)) if reason == ACCESSIBILITY_PERMISSION_REQUIRED => {
-                return Err(Error::Selection(reason));
+                Err(Error::Selection(reason))
             }
-            _ => {}
-        }
-        if let Some(event) = read_clipboard_selection()? {
-            return Ok(Some(event));
-        }
-
-        match accessibility_selection? {
-            AccessibilitySelection::Text(event) => Ok(Some(event)),
-            AccessibilitySelection::Empty | AccessibilitySelection::Unavailable => Ok(None),
+            // 部分应用对不支持的属性返回通用错误，复制也无结果时保留原始诊断。
+            Err(error) => match read_clipboard_selection()? {
+                Some(selection) => Ok(Some(selection)),
+                None => Err(error),
+            },
         }
     }
 
@@ -524,7 +526,7 @@ mod macos {
         decoded != 0 && range.location >= 0 && range.length == 0
     }
 
-    /// 复制一次选区，等待更新后恢复剪贴板的纯文本内容。
+    /// 仅在原应用仍持有焦点时复制一次，并保留原剪贴板中的所有项目。
     fn current_clipboard_selection(
         application: &NSRunningApplication,
         app_bundle_id: Option<String>,
@@ -534,16 +536,12 @@ mod macos {
         if !application.isActive() {
             return Ok(None);
         }
-        let previous_clipboard = read_clipboard_text();
-        let marker = format!("__SNAPTEXT_SELECTION_MARKER_{}__", uuid::Uuid::new_v4());
-        let copied_text = write_clipboard_text(&marker).and_then(|()| {
-            let marker_change_count = clipboard_change_count();
-            copy_frontmost_selection()?;
-            Ok(wait_for_copied_selection(marker_change_count, &marker))
-        });
-        restore_clipboard(&previous_clipboard);
-
-        let event = copied_text?.and_then(|text| selection_event_from_text(text, app_bundle_id));
+        let copied_text = copy_preserving_clipboard(
+            &NSPasteboard::generalPasteboard(),
+            || application.isActive(),
+            copy_frontmost_selection,
+        )?;
+        let event = copied_text.and_then(|text| selection_event_from_text(text, app_bundle_id));
         if event
             .as_ref()
             .is_some_and(|event| looks_like_garbled_selection(&event.text))
@@ -554,31 +552,69 @@ mod macos {
         Ok(event)
     }
 
-    fn clipboard_change_count() -> isize {
-        let pasteboard = NSPasteboard::generalPasteboard();
-        pasteboard.changeCount()
+    /// 已绑定到剪贴板的项目不能再次写回，逐项复制每种格式到新的独立对象。
+    fn snapshot_clipboard(
+        pasteboard: &NSPasteboard,
+    ) -> Result<Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>>> {
+        let unavailable = || Error::Selection("无法完整备份剪贴板，已跳过复制划词".to_owned());
+        let items = pasteboard.pasteboardItems().ok_or_else(unavailable)?;
+        let mut copies = Vec::with_capacity(items.len());
+        for item in items.iter() {
+            let copy = NSPasteboardItem::new();
+            let types = item.types();
+            if types.is_empty() {
+                return Err(unavailable());
+            }
+            for format in types.iter() {
+                let data = item.dataForType(&format).ok_or_else(unavailable)?;
+                if !copy.setData_forType(&data, &format) {
+                    return Err(unavailable());
+                }
+            }
+            copies.push(ProtocolObject::from_retained(copy));
+        }
+        Ok(NSArray::from_retained_slice(&copies))
     }
 
-    /// 在有限的轮询时间内读取前台应用写入的剪贴板文本。
-    fn wait_for_copied_selection(previous_change_count: isize, marker: &str) -> Option<String> {
+    /// 通过所有权变化识别同文复制，超时或复制失败时无需清空剪贴板。
+    fn copy_preserving_clipboard(
+        pasteboard: &NSPasteboard,
+        is_active: impl Fn() -> bool,
+        copy: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<String>> {
+        let before = pasteboard.changeCount();
+        let previous = snapshot_clipboard(pasteboard)?;
+        if !is_active() || pasteboard.changeCount() != before {
+            return Ok(None);
+        }
+        copy()?;
+
+        // 应用可以先清空再异步提供数据，等待文本就绪或本次复制超时。
+        let copied = before.wrapping_add(1);
+        let mut text = None;
         for _ in 0..CLIPBOARD_COPY_POLL_COUNT {
             thread::sleep(Duration::from_millis(CLIPBOARD_COPY_POLL_MS));
-            if clipboard_change_count() == previous_change_count {
+            let count = pasteboard.changeCount();
+            if count == before {
                 continue;
             }
-
-            let text = read_clipboard_text();
-            if text != marker {
-                return Some(text);
+            if count != copied || !is_active() {
+                return Ok(None);
+            }
+            text = pasteboard.stringForType(unsafe { NSPasteboardTypeString });
+            if text.is_some() {
+                break;
             }
         }
-        None
-    }
-
-    fn restore_clipboard(previous: &str) {
-        if let Err(err) = write_clipboard_text(previous) {
-            tracing::warn!(error = %err, "failed to restore clipboard after selection fallback");
+        // 读取期间若发生另一次复制，保留新内容，避免误译或覆盖它。
+        if !is_active() || pasteboard.changeCount() != copied {
+            return Ok(None);
         }
+        pasteboard.clearContents();
+        if !previous.is_empty() && !pasteboard.writeObjects(&previous) {
+            return Err(Error::Selection("划词后无法恢复剪贴板内容".to_owned()));
+        }
+        Ok(text.map(|value| value.to_string()))
     }
 
     /// 向前台应用发送只带 Command 修饰键的复制事件。
@@ -634,28 +670,6 @@ mod macos {
         // Continue after a short wait so holding a modifier key does not hang
         // selection translation. The synthetic copy event still sets only Cmd.
         tracing::debug!("copying selection while a keyboard modifier is still pressed");
-    }
-
-    /// 读取系统剪贴板中的纯文本。
-    fn read_clipboard_text() -> String {
-        let pasteboard = NSPasteboard::generalPasteboard();
-        pasteboard
-            .stringForType(unsafe { NSPasteboardTypeString })
-            .map(|value| value.to_string())
-            .unwrap_or_default()
-    }
-
-    fn write_clipboard_text(text: &str) -> Result<()> {
-        let pasteboard = NSPasteboard::generalPasteboard();
-        pasteboard.clearContents();
-        let text = NSString::from_str(text);
-        if pasteboard.setString_forType(&text, unsafe { NSPasteboardTypeString }) {
-            Ok(())
-        } else {
-            Err(Error::Selection(
-                "failed to write clipboard text".to_owned(),
-            ))
-        }
     }
 
     /// 在指定对象上限时查询属性，接管系统返回的 Core Foundation 对象。
@@ -774,22 +788,161 @@ mod macos {
             assert_eq!(selection.expect("selection result"), copied);
         }
 
-        /// 提取到剪贴板文本时沿用原有优先级，复制无内容时使用辅助功能文本。
+        /// 有效的原生选区应直接返回，避免触碰用户剪贴板。
         #[test]
-        fn clipboard_text_has_priority_over_accessibility_text() {
+        fn accessibility_text_skips_clipboard_probe() {
             let native = selection_event_from_text("native text", None).expect("native selection");
-            let copied = selection_event_from_text("copied text", None);
             let selection = selection_with_clipboard_fallback(
                 Ok(AccessibilitySelection::Text(native.clone())),
-                || Ok(copied.clone()),
-            );
-            assert_eq!(selection.expect("clipboard result"), copied);
-
-            let selection = selection_with_clipboard_fallback(
-                Ok(AccessibilitySelection::Text(native.clone())),
-                || Ok(None),
+                || panic!("valid selection must not probe the clipboard"),
             );
             assert_eq!(selection.expect("accessibility result"), Some(native));
+        }
+
+        /// 仅操作新建的命名剪贴板，测试结束时释放系统持有的临时数据。
+        fn with_test_pasteboard(test: impl FnOnce(&NSPasteboard)) {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            test(&board);
+            // SAFETY: releaseGlobally 是 NSPasteboard 提供的无参清理方法，仅用于临时板。
+            let _: () = unsafe { objc2::msg_send![&*board, releaseGlobally] };
+        }
+
+        /// 以一次所有权变化模拟前台应用响应复制快捷键。
+        fn put_test_text(board: &NSPasteboard, text: &str) {
+            board.clearContents();
+            let text_type = unsafe { NSPasteboardTypeString };
+            assert!(
+                board.setString_forType(&objc2_foundation::NSString::from_str(text), text_type)
+            );
+        }
+
+        /// 多项目、多格式和重复文本均须原样保留，文件 URL 不能降级成路径文字。
+        #[test]
+        fn clipboard_copy_restores_all_items_and_formats() {
+            use objc2_app_kit::{
+                NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeRTF,
+            };
+            use objc2_foundation::{NSData, NSString};
+
+            with_test_pasteboard(|board| {
+                let rich = NSPasteboardItem::new();
+                let image = NSPasteboardItem::new();
+                let file = NSPasteboardItem::new();
+                let text_type = unsafe { NSPasteboardTypeString };
+                let utf16_type = NSString::from_str("public.utf16-external-plain-text");
+                let rtf_type = unsafe { NSPasteboardTypeRTF };
+                let png_type = unsafe { NSPasteboardTypePNG };
+                let file_type = unsafe { NSPasteboardTypeFileURL };
+                let rtf = NSData::with_bytes(br"{\rtf1 original}");
+                let utf16 = NSData::with_bytes(b"\xff\xfeo\0r\0i\0g\0i\0n\0a\0l\0");
+                let png = NSData::with_bytes(b"\x89PNG\r\n\x1a\n");
+                let url = NSData::with_bytes(b"file:///tmp/snaptext-fixture.png");
+                assert!(rich.setData_forType(&NSData::with_bytes(b"original"), text_type));
+                assert!(rich.setData_forType(&rtf, rtf_type));
+                // AppKit 会为 RTF 延迟生成 UTF-16。显式填入该格式，避免测试线程回调自己。
+                assert!(rich.setData_forType(&utf16, &utf16_type));
+                assert!(image.setData_forType(&png, png_type));
+                assert!(file.setData_forType(&url, file_type));
+                board.clearContents();
+                assert!(board.writeObjects(&NSArray::from_slice(&[
+                    ProtocolObject::from_ref(&*rich),
+                    ProtocolObject::from_ref(&*image),
+                    ProtocolObject::from_ref(&*file),
+                ])));
+
+                for text in ["original", "new selection"] {
+                    let selected = copy_preserving_clipboard(
+                        board,
+                        || true,
+                        || {
+                            put_test_text(board, text);
+                            Ok(())
+                        },
+                    )
+                    .expect("copy");
+                    assert_eq!(selected.as_deref(), Some(text));
+                    let items = board.pasteboardItems().expect("restored items");
+                    assert_eq!(items.len(), 3);
+                    let restored = items.objectAtIndex(0);
+                    assert_eq!(
+                        restored.stringForType(text_type).unwrap().to_string(),
+                        "original"
+                    );
+                    assert_eq!(restored.dataForType(rtf_type).as_deref(), Some(&*rtf));
+                    assert_eq!(restored.dataForType(&utf16_type).as_deref(), Some(&*utf16));
+                    assert_eq!(
+                        items.objectAtIndex(1).dataForType(png_type).as_deref(),
+                        Some(&*png)
+                    );
+                    assert_eq!(
+                        items.objectAtIndex(2).dataForType(file_type).as_deref(),
+                        Some(&*url)
+                    );
+                }
+            });
+        }
+
+        /// 空剪贴板仍为空，复制失败和用户随后复制的新内容均应保留现场。
+        #[test]
+        fn clipboard_copy_preserves_empty_and_concurrently_replaced_contents() {
+            with_test_pasteboard(|board| {
+                let copied = copy_preserving_clipboard(
+                    board,
+                    || true,
+                    || {
+                        put_test_text(board, "temporary");
+                        Ok(())
+                    },
+                )
+                .expect("empty clipboard");
+                assert_eq!(copied.as_deref(), Some("temporary"));
+                assert!(board.pasteboardItems().unwrap().is_empty());
+
+                put_test_text(board, "original");
+                let count = board.changeCount();
+                let failed = copy_preserving_clipboard(
+                    board,
+                    || true,
+                    || Err(Error::Selection("copy failed".into())),
+                );
+                assert!(failed.is_err());
+                assert_eq!(board.changeCount(), count);
+                let interrupted = copy_preserving_clipboard(
+                    board,
+                    || true,
+                    || {
+                        put_test_text(board, "temporary");
+                        put_test_text(board, "newer copy");
+                        Ok(())
+                    },
+                )
+                .expect("another copy");
+                assert!(interrupted.is_none());
+                let latest = board
+                    .stringForType(unsafe { NSPasteboardTypeString })
+                    .unwrap();
+                assert_eq!(latest.to_string(), "newer copy");
+            });
+        }
+
+        /// 失焦时跳过复制，应用未响应时也不能把之前的剪贴板内容当作选区。
+        #[test]
+        fn clipboard_probe_skips_inactive_and_unresponsive_apps() {
+            with_test_pasteboard(|board| {
+                put_test_text(board, "original");
+                let before = board.changeCount();
+                let inactive = copy_preserving_clipboard(
+                    board,
+                    || false,
+                    || panic!("do not send copy after losing focus"),
+                )
+                .expect("inactive app");
+                assert!(inactive.is_none());
+                let timeout =
+                    copy_preserving_clipboard(board, || true, || Ok(())).expect("unresponsive app");
+                assert!(timeout.is_none());
+                assert_eq!(board.changeCount(), before);
+            });
         }
 
         /// 只有有效的零长度范围能确认选区为空。

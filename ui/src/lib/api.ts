@@ -155,14 +155,14 @@ export function translateSelection(text: string) {
   return tauriInvoke<HistoryRecord>("translate_selection", { text });
 }
 
-/** 传递语言、真实来源和 OCR 元信息；受控任务由前端确认后再发布结果。 */
+/** 带请求编号时返回待确认的译文，旧入口直接返回已保存的记录。 */
 export function translateText(sourceText: string, targetLang?: string, sourceLang?: string, context: TextTranslationContext = {}) {
-  return tauriInvoke<HistoryRecord>("translate_text", { sourceText, targetLang, sourceLang, ...context });
+  return tauriInvoke<TranslationResult | HistoryRecord>("translate_text", { sourceText, targetLang, sourceLang, ...context });
 }
 
-/** 将已通过当前任务校验的结果同步给固钉窗口。 */
-export function publishResultSnapshot(snapshot: PinnedResultPayload) {
-  return tauriInvoke<void>("publish_result_snapshot", { snapshot });
+/** 确认工作区结果并保存历史，省略编号时只同步固钉窗口。 */
+export function publishResultSnapshot(snapshot: PinnedResultPayload | TranslationResult, requestId?: string) {
+  return tauriInvoke<void>("publish_result_snapshot", { snapshot, requestId });
 }
 
 export function retranslateResultText(request: TranslationRequest) {

@@ -678,8 +678,8 @@ def main() -> int:
             f"models/manifest.example.json is missing {model_name}",
         )
     check(
-        "SNAPTEXT_OCR_MODEL_DIR=models" in models_readme,
-        "models/README.md is missing the smoke test command",
+        "SNAPTEXT_OCR_ENGINE=paddle" in models_readme and "SNAPTEXT_OCR_MODEL_DIR=" in models_readme,
+        "models/README.md is missing the Paddle smoke test command",
     )
     check(
         "python3 scripts/verify_ocr_models.py" in models_readme,
@@ -756,10 +756,13 @@ def main() -> int:
 
     snaptext_cloud_client = read_text(ROOT / "ui/src/lib/snaptext-cloud.ts")
     settings_page = read_text(ROOT / "ui/src/routes/settings.tsx")
+    workspace_page = read_text(ROOT / "ui/src/routes/index.tsx")
     provider_controls = read_text(ROOT / "ui/src/components/provider-settings.tsx")
     provider_config = read_text(ROOT / "ui/src/lib/translation-provider.ts")
-    # 设置页挂载服务对话框，具体选项来自与主窗口共用的服务列表。
-    check("<ProviderDialog" in settings_page, "settings page is missing the provider dialog")
+    # 工作台在弹窗中编辑服务，设置页直接嵌入同一个编辑器。
+    check("<ProviderEditor" in settings_page, "settings page is missing the provider editor")
+    check("<ProviderDialog" in workspace_page, "workspace is missing the provider dialog")
+    check("<ProviderEditor" in provider_controls, "provider dialog is missing the shared editor")
     client_snaptext_source = provider_controls + provider_config + snaptext_cloud_client
     for expected in (
         "clientSnapTextCloudEndpoint",

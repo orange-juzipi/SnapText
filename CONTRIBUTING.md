@@ -41,7 +41,7 @@ python3 scripts/release_preflight.py
 真实 OCR smoke test 依赖本地模型，默认不会在普通测试中执行：
 
 ```bash
-SNAPTEXT_OCR_MODEL_DIR=models cargo test -p snaptext-core --test ocr_smoke -- --ignored --nocapture
+SNAPTEXT_OCR_ENGINE=paddle SNAPTEXT_OCR_MODEL_DIR="$PWD/models" cargo test -p snaptext-core --test ocr_smoke -- --ignored --nocapture
 ```
 
 图片入口接受最大 25 MiB、解码后不超过 2400 万像素的图片。翻译请求上限为每批 8 条、每条 12,000 字符、总计 24,000 字符。

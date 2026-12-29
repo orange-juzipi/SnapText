@@ -86,16 +86,35 @@ impl HistoryStore {
         dictionary_entries: &[DictionaryEntry],
         text_lines: &[TextLine],
     ) -> Result<HistoryRecord> {
+        self.insert_translation(record, dictionary_entries, text_lines, None)
+    }
+
+    /// 按工作区请求编号去重，旧入口没有编号时每次翻译都保留一条记录。
+    pub fn insert_translation(
+        &self,
+        record: NewHistoryRecord,
+        dictionary_entries: &[DictionaryEntry],
+        text_lines: &[TextLine],
+        request_id: Option<&str>,
+    ) -> Result<HistoryRecord> {
         validate_record(&record)?;
+        if request_id.is_some_and(|id| id.trim().is_empty()) {
+            return Err(Error::History(
+                "translation request id cannot be empty".to_owned(),
+            ));
+        }
         let dictionary_json = serde_json::to_string(dictionary_entries)
             .map_err(|err| Error::History(err.to_string()))?;
         let text_lines_json =
             serde_json::to_string(text_lines).map_err(|err| Error::History(err.to_string()))?;
 
         let created_at = now_ms()?;
-        self.conn.execute(
-            "INSERT INTO history (created_at, source, source_text, target_lang, translated_text, dictionary_json, text_lines_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        // 插入、清理旧记录和读回属于同一次确认，任一步失败都可安全重试。
+        let transaction = self.conn.unchecked_transaction()?;
+        let inserted = transaction.execute(
+            "INSERT INTO history (created_at, source, source_text, target_lang, translated_text, dictionary_json, text_lines_json, request_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(request_id) DO NOTHING",
             params![
                 created_at,
                 source_to_str(&record.source),
@@ -104,13 +123,24 @@ impl HistoryStore {
                 record.translated_text,
                 dictionary_json,
                 text_lines_json,
+                request_id,
             ],
         )?;
-        self.prune()?;
-
-        let id = self.conn.last_insert_rowid();
-        self.get(id)?
-            .ok_or_else(|| Error::History("inserted history record was not found".to_owned()))
+        let id = if inserted == 0 {
+            transaction.query_row(
+                "SELECT id FROM history WHERE request_id = ?1",
+                [request_id],
+                |row| row.get(0),
+            )?
+        } else {
+            self.prune()?;
+            transaction.last_insert_rowid()
+        };
+        let saved = self
+            .get(id)?
+            .ok_or_else(|| Error::History("inserted history record was not found".to_owned()))?;
+        transaction.commit()?;
+        Ok(saved)
     }
 
     pub fn recent(&self, limit: usize) -> Result<Vec<HistoryRecord>> {
@@ -218,6 +248,14 @@ impl HistoryStore {
                 ))?;
             }
         }
+        // SQLite 允许唯一索引中存在多个 NULL，历史版本写入的记录可以原样保留。
+        if !columns.iter().any(|column| column == "request_id") {
+            self.conn
+                .execute_batch("ALTER TABLE history ADD COLUMN request_id TEXT")?;
+        }
+        self.conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_history_request_id ON history(request_id)",
+        )?;
         Ok(())
     }
 
@@ -569,6 +607,29 @@ mod tests {
 
         assert!(err.to_string().contains("invalid history source"));
     }
+    /// 重试同一确认只能写一次，用户主动重译相同文字则是一次新请求。
+    #[test]
+    fn confirmation_is_idempotent_per_translation_request() {
+        let store = HistoryStore::in_memory().expect("history");
+        let first = store
+            .insert_translation(record(1), &[], &[], Some("first"))
+            .expect("first");
+        let retry = store
+            .insert_translation(record(1), &[], &[], Some("first"))
+            .expect("retry");
+        let next = store
+            .insert_translation(record(1), &[], &[], Some("next"))
+            .expect("next");
+        assert_eq!(first, retry);
+        assert_ne!(first.id, next.id);
+        assert!(
+            store
+                .insert_translation(record(1), &[], &[], Some(" "))
+                .is_err()
+        );
+        assert_eq!(store.recent(10).expect("records"), vec![next, first]);
+    }
+
     /// 原有数据库升级后仍可读取旧记录，新记录的元信息跨重新打开保存。
     #[test]
     fn legacy_history_migrates_and_metadata_survives_reopen() {

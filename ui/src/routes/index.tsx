@@ -27,7 +27,6 @@ import {
   unpinResultWindow,
   voiceInputSupported,
   events,
-  publishResultSnapshot,
 } from "@/lib/api";
 import { translatorProviderDetailLabel } from "@/lib/format";
 import { labelsForLanguage, type Labels } from "@/lib/labels";
@@ -40,9 +39,11 @@ import {
   resolveTargetLang,
 } from "@/lib/language";
 import { errorMessage } from "@/lib/errors";
+import { boxFromPoints, cropSelectionStyle, selectionToRegion } from "@/lib/selection";
 import { isSpeechSupported, speakText, stopSpeech } from "@/lib/speech";
 import {
   useConfigQuery,
+  useConfirmTranslation,
   usePinResultMutation,
   useTranslateImageMutation,
   useTranslateTextMutation,
@@ -79,24 +80,18 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 type SpeechAccent = "american" | "british";
-/** Stores the temporary selection drawn over an imported image preview. */
-type ImageCropSelection = {
-  /** Left edge in preview CSS pixels. */
-  x: number;
-  /** Top edge in preview CSS pixels. */
-  y: number;
-  /** Selection width in preview CSS pixels. */
-  width: number;
-  /** Selection height in preview CSS pixels. */
-  height: number;
-};
-
-/** Stores the pointer origin while the user drags an image crop. */
+/** 拖动过程只记录相对位置，取消时仍显示上次确认的原图选区。 */
 type ImageCropDrag = {
-  /** Pointer x coordinate relative to the preview surface. */
+  /** 正在裁剪的指针，忽略其他手指或鼠标的事件。 */
+  pointerId: number;
+  /** 起点在可见图片宽度中的比例。 */
   startX: number;
-  /** Pointer y coordinate relative to the preview surface. */
+  /** 起点在可见图片高度中的比例。 */
   startY: number;
+  /** 当前指针在图片宽度中的比例。 */
+  endX: number;
+  /** 当前指针在图片高度中的比例。 */
+  endY: number;
 };
 
 const DEFAULT_IMAGE_PREPROCESS: ImagePreprocessOptions = {
@@ -118,6 +113,7 @@ export function WorkspacePage() {
   const cloudFallback = !usesCloudOcr && configQuery.data?.ocr.cloud_fallback === true;
   const labels = labelsForLanguage(configQuery.data?.ui.language);
   const workspace = useWorkspaceState();
+  const confirmTranslation = useConfirmTranslation(workspace.showError);
 
   const translateTextMutation = useTranslateTextMutation();
   const translateImageMutation = useTranslateImageMutation();
@@ -133,14 +129,22 @@ export function WorkspacePage() {
   const [imageInput, setImageInput] = useState<ImageInput | null>(null);
   const [imageProcessing, setImageProcessing] = useState(false);
   const [imageCrop, setImageCrop] = useState<Region | null>(null);
-  const [imageCropSelection, setImageCropSelection] = useState<ImageCropSelection | null>(null);
   const [imageCropDrag, setImageCropDrag] = useState<ImageCropDrag | null>(null);
+  const imageCropSelection = imageCropDrag
+    ? cropSelectionStyle(
+        boxFromPoints(imageCropDrag.startX, imageCropDrag.startY, imageCropDrag.endX, imageCropDrag.endY),
+        { width: 1, height: 1 },
+      )
+    : imageCrop && imageInput && cropSelectionStyle(imageCrop, imageInput);
   const [imagePreprocess, setImagePreprocess] = useState<ImagePreprocessOptions>(DEFAULT_IMAGE_PREPROCESS);
   const [imageViewerOpen, setImageViewerOpen] = useState(false);
   const [imageSettingsOpen, setImageSettingsOpen] = useState(false);
   const [ocrReviewOpen, setOcrReviewOpen] = useState(false);
-  const [translationError, setTranslationError] = useState("");
-  const [failedTranslation, setFailedTranslation] = useState<{
+  const [lastFailure, setLastFailure] = useState<{
+    /** 失败请求的工作区编号，用来识别内容相同的后续任务。 */
+    runId: number;
+    /** 与本次重试操作对应的错误提示。 */
+    message: string;
     /** Source text used by the failed request. */
     sourceText: string;
     /** Resolved source language used by the failed request. */
@@ -148,9 +152,10 @@ export function WorkspacePage() {
     /** Resolved target language used by the failed request. */
     targetLang: string;
   } | null>(null);
+  // 划词、截图或历史记录可用相同原文替换当前任务，旧任务的重试操作随之失效。
+  const failedTranslation = lastFailure && workspace.isTranslationCurrent(lastFailure.runId) ? lastFailure : null;
   const [draggingFile, setDraggingFile] = useState(false);
   const imageLoadIdRef = useRef(0);
-  const imageCropSelectionBeforeDragRef = useRef<ImageCropSelection | null>(null);
   const sourceTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   // 普通关闭时返回校对按钮，选择某行后则把键盘交给原文编辑器。
   const reviewReturnFocusRef = useRef<HTMLButtonElement | HTMLTextAreaElement | null>(null);
@@ -158,19 +163,9 @@ export function WorkspacePage() {
   const voiceInputBaseTextRef = useRef("");
   const voiceInputDraftRef = useRef("");
   const textInputRef = useRef(workspace.textInput);
-  const autoTranslatingRef = useRef(false);
-  const [autoRequestSettled, setAutoRequestSettled] = useState(0);
+  // 防抖完成后仅保留待翻译的代次，真正执行时读取当时的原文和语言。
+  const [debouncedTranslationId, setDebouncedTranslationId] = useState<number | null>(null);
   const mountedRef = useRef(false);
-  const skipNextAutoTranslateRef = useRef(false);
-  const autoTranslatePendingRef = useRef<{
-    /** Source text waiting for an active request to settle. */
-    sourceText: string;
-    /** Resolved source language for the queued request. */
-    sourceLang: string;
-    /** Resolved target language for the queued request. */
-    targetLang: string;
-  } | null>(null);
-  const lastAutoTranslatedKeyRef = useRef("");
   const translationRunIdRef = useRef(0);
   const detectedSourceLang = detectSourceLang(workspace.textInput);
   const sourceSpeechLang = resolveSourceSpeechLang(workspace.textInput, workspace.sourceLang);
@@ -227,7 +222,6 @@ export function WorkspacePage() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      autoTranslatePendingRef.current = null;
       // 离开页面只取消本页拥有的请求，不能取消刚由原生事件发起的新任务。
       if (translationRunIdRef.current > 0 && workspace.isTranslationCurrent(translationRunIdRef.current)) {
         workspace.cancelTranslation();
@@ -239,17 +233,6 @@ export function WorkspacePage() {
     // A new OCR result starts with the review panel closed so it never obscures the fresh source text.
     setOcrReviewOpen(false);
   }, [workspace.snapshot.sourceText, workspace.snapshot.textLines.length]);
-
-  useEffect(() => {
-    if (!failedTranslation) return;
-    const sourceText = workspace.textInput.trim();
-    const sourceLang = resolveSourceLang(sourceText, workspace.sourceLang) ?? AUTO_SOURCE_LANG;
-    const targetLang = resolveTargetLang(sourceText, workspace.targetLang);
-    if (autoTranslateKey(sourceText, sourceLang, targetLang) === autoTranslateKey(failedTranslation.sourceText, failedTranslation.sourceLang, failedTranslation.targetLang)) return;
-    // A new source or language pair invalidates the old retry action and its error message.
-    setFailedTranslation(null);
-    setTranslationError("");
-  }, [failedTranslation, workspace.textInput, workspace.sourceLang, workspace.targetLang]);
 
   useEffect(() => {
     let mounted = true;
@@ -310,80 +293,41 @@ export function WorkspacePage() {
     return () => stopSpeech();
   }, [workspace.textInput, workspace.snapshot.sourceText, workspace.snapshot.result]);
 
+  // 防抖跟随共享输入代次。取消、原生任务或切换页面都会清理旧定时器。
   useEffect(() => {
-    if (workspace.ocrLoading) {
-      autoTranslatePendingRef.current = null;
-      return;
-    }
-    if (workspace.snapshot.requiresReview) {
-      autoTranslatePendingRef.current = null;
-      // OCR-only flows deliberately wait for a user edit or an explicit translate action.
-      return;
-    }
-    if (skipNextAutoTranslateRef.current) {
-      // OCR-only mode intentionally leaves the recognized text for manual review.
-      skipNextAutoTranslateRef.current = false;
-      return;
-    }
-    if (!autoTranslateEnabled) {
-      autoTranslatePendingRef.current = null;
-      if (!autoTranslateEnabled && workspace.snapshot.sourceText.trim() !== workspace.textInput.trim()) {
-        workspace.clearTranslation();
-      }
-      return;
-    }
-    const sourceText = workspace.textInput.trim();
-    if (!sourceText) {
-      autoTranslatePendingRef.current = null;
-      lastAutoTranslatedKeyRef.current = "";
-      workspace.clearTranslation();
-      return;
-    }
-    const sourceLang = resolveSourceLang(sourceText, workspace.sourceLang) ?? AUTO_SOURCE_LANG;
-    const targetLang = resolveTargetLang(sourceText, workspace.targetLang);
-    const requestKey = autoTranslateKey(sourceText, sourceLang, targetLang);
-    if (requestKey === lastAutoTranslatedKeyRef.current) return;
-
+    setDebouncedTranslationId(null);
+    const id = workspace.autoTranslationId;
+    if (id === null || !autoTranslateEnabled || !hasSourceText || hasTranslationText || workspace.snapshot.requiresReview) return;
     const timeout = window.setTimeout(() => {
-      void runAutoTranslate(sourceText, sourceLang, targetLang);
+      if (workspace.isTranslationCurrent(id)) setDebouncedTranslationId(id);
     }, AUTO_TRANSLATE_DEBOUNCE_MS);
-
     return () => window.clearTimeout(timeout);
-  }, [autoTranslateEnabled, workspace.ocrLoading, workspace.snapshot.requiresReview, workspace.sourceLang, workspace.targetLang, workspace.textInput]);
-
-  useEffect(() => {
-    const sourceText = workspace.snapshot.sourceText.trim();
-    if (!workspace.snapshot.result.trim() || sourceText !== workspace.textInput.trim()) return;
-    const sourceLang = resolveSourceLang(sourceText, workspace.sourceLang) ?? AUTO_SOURCE_LANG;
-    const targetLang = resolveTargetLang(sourceText, workspace.snapshot.targetLang);
-    lastAutoTranslatedKeyRef.current = autoTranslateKey(sourceText, sourceLang, targetLang);
   }, [
-    workspace.snapshot.result,
-    workspace.snapshot.sourceText,
-    workspace.snapshot.targetLang,
-    workspace.textInput,
+    autoTranslateEnabled,
+    hasSourceText,
+    hasTranslationText,
+    workspace.snapshot.requiresReview,
+    workspace.autoTranslationId,
+    workspace.isTranslationCurrent,
   ]);
 
+  // 上一次 IPC 可能早于或晚于防抖结束。使用当前渲染的忙闲状态并校验代次，只消费最新输入。
   useEffect(() => {
-    if (workspace.translating || translateTextMutation.isPending || autoTranslatingRef.current) return;
-    const pending = autoTranslatePendingRef.current;
-    if (!pending) return;
-    autoTranslatePendingRef.current = null;
-    if (!autoTranslateEnabled || workspace.ocrLoading || workspace.snapshot.requiresReview) return;
+    if (debouncedTranslationId === null || !workspace.isTranslationCurrent(debouncedTranslationId)) return;
+    if (!autoTranslateEnabled || workspace.ocrLoading || workspace.translating || translateTextMutation.isPending) return;
+    setDebouncedTranslationId(null);
     const sourceText = workspace.textInput.trim();
     const sourceLang = resolveSourceLang(sourceText, workspace.sourceLang) ?? AUTO_SOURCE_LANG;
     const targetLang = resolveTargetLang(sourceText, workspace.targetLang);
-    if (autoTranslateKey(sourceText, sourceLang, targetLang) !== autoTranslateKey(pending.sourceText, pending.sourceLang, pending.targetLang)) return;
-    // 使用本次渲染的状态启动队列，避免旧 Promise 闭包永久保留 isPending=true。
-    void runAutoTranslate(pending.sourceText, pending.sourceLang, pending.targetLang);
-  }, [autoRequestSettled, autoTranslateEnabled, translateTextMutation.isPending, workspace.translating, workspace.ocrLoading, workspace.snapshot.requiresReview, workspace.textInput, workspace.sourceLang, workspace.targetLang]);
+    void runTranslateText(sourceText, sourceLang, targetLang, "auto");
+  }, [debouncedTranslationId, autoTranslateEnabled, workspace.ocrLoading, workspace.translating, translateTextMutation.isPending]);
 
   /** Applies a translation only while its input and language context are still current. */
   async function runTranslateText(sourceText: string, sourceLang: string, targetLang: string, mode: "manual" | "auto") {
     const runId = workspace.beginTranslation();
+    const requestId = crypto.randomUUID();
     translationRunIdRef.current = runId;
-    setTranslationError("");
-    setFailedTranslation(null);
+    setLastFailure(null);
     await runTranslationTask({
       id: runId,
       isCurrent: (id) => mountedRef.current && workspace.isTranslationCurrent(id),
@@ -392,43 +336,21 @@ export function WorkspacePage() {
         sourceLang,
         targetLang,
         ...translationContext(workspace.snapshot, sourceText),
-        requestId: crypto.randomUUID(),
+        requestId,
       }),
       apply: (record) => {
-        lastAutoTranslatedKeyRef.current = autoTranslateKey(sourceText, sourceLang, targetLang);
         workspace.setTranslationResultOnly(record);
-        void publishResultSnapshot(record).catch(() => undefined);
+        confirmTranslation(record, requestId);
         workspace.setStatus(labels.textTranslated);
       },
       fail: (error) => {
         const message = errorMessage(error);
-        setTranslationError(message);
-        setFailedTranslation({ sourceText, sourceLang, targetLang });
+        setLastFailure({ runId, message, sourceText, sourceLang, targetLang });
         if (mode === "manual") workspace.showError(message);
         else workspace.setStatus(message);
       },
       finish: () => workspace.finishTranslation(runId),
     });
-  }
-
-  /** Serializes automatic requests and keeps only the latest pending input. */
-  async function runAutoTranslate(sourceText: string, sourceLang: string, targetLang: string) {
-    const requestKey = autoTranslateKey(sourceText, sourceLang, targetLang);
-    if (requestKey === lastAutoTranslatedKeyRef.current) return;
-    if (autoTranslatingRef.current || workspace.translating || translateTextMutation.isPending) {
-      autoTranslatePendingRef.current = { sourceText, sourceLang, targetLang };
-      return;
-    }
-
-    autoTranslatingRef.current = true;
-    autoTranslatePendingRef.current = null;
-    try {
-      await runTranslateText(sourceText, sourceLang, targetLang, "auto");
-    } finally {
-      autoTranslatingRef.current = false;
-      // 编辑输入可能提前结束可见 loading，仍需在原 IPC 完成后唤醒最新队列。
-      if (mountedRef.current) setAutoRequestSettled((version) => version + 1);
-    }
   }
 
   /** Translates the currently selected source text and resolved language pair. */
@@ -440,17 +362,13 @@ export function WorkspacePage() {
     }
     const sourceLang = resolveSourceLang(sourceText, workspace.sourceLang) ?? AUTO_SOURCE_LANG;
     const targetLang = resolveTargetLang(sourceText, workspace.targetLang);
-    autoTranslatePendingRef.current = null;
     await runTranslateText(sourceText, sourceLang, targetLang, "manual");
   }
 
   /** Cancels the visible translation request and invalidates its eventual response. */
   function handleCancelTranslation() {
     if (!workspace.translating) return;
-    autoTranslatePendingRef.current = null;
     workspace.cancelTranslation();
-    setTranslationError("");
-    setFailedTranslation(null);
     workspace.setStatus(labels.translationCancelled);
   }
 
@@ -490,10 +408,9 @@ export function WorkspacePage() {
       };
       setImageInput(nextImageInput);
       setImageCrop(null);
-      setImageCropSelection(null);
+      setImageCropDrag(null);
       setImageViewerOpen(false);
       setImageSettingsOpen(false);
-      imageCropSelectionBeforeDragRef.current = null;
       workspace.setStatus(labels.imageLoaded);
       if (translateAfterLoad) {
         // The newly loaded image has no crop yet; pass the explicit override before React commits state.
@@ -538,58 +455,53 @@ export function WorkspacePage() {
     void loadImageFile(file, !usesCloudOcr && configQuery.data?.ocr.cloud_fallback === false);
   }
 
+  /** 从任一入口关闭预览时丢弃拖动草稿，保留已确认的裁剪区域。 */
+  function handleImageViewerOpenChange(open: boolean) {
+    setImageViewerOpen(open);
+    if (!open) setImageCropDrag(null);
+  }
+
   /** Starts a bounded crop gesture on the imported image preview. */
   function handleImageCropPointerDown(event: React.PointerEvent<HTMLDivElement>) {
-    if (!imageInput || imageProcessing || event.button !== 0 || !event.isPrimary) return;
+    if (!imageInput || imageProcessing || imageCropDrag || event.button !== 0 || !event.isPrimary) return;
     event.currentTarget.setPointerCapture(event.pointerId);
-    const point = imagePreviewPoint(event);
-    imageCropSelectionBeforeDragRef.current = imageCropSelection;
-    setImageCropDrag({ startX: point.x, startY: point.y });
-    setImageCropSelection({ x: point.x, y: point.y, width: 0, height: 0 });
+    const { x, y } = imagePreviewPoint(event);
+    setImageCropDrag({ pointerId: event.pointerId, startX: x, startY: y, endX: x, endY: y });
   }
 
   /** Updates the visible crop rectangle while the pointer is held down. */
   function handleImageCropPointerMove(event: React.PointerEvent<HTMLDivElement>) {
-    if (!imageInput || !imageCropDrag) return;
-    const point = imagePreviewPoint(event);
-    setImageCropSelection(
-      imageSelectionFromPoints(imageCropDrag.startX, imageCropDrag.startY, point.x, point.y),
-    );
+    if (imageCropDrag?.pointerId !== event.pointerId) return;
+    const { x, y } = imagePreviewPoint(event);
+    setImageCropDrag({ ...imageCropDrag, endX: x, endY: y });
   }
 
   /** Commits the preview rectangle as source-image pixels for the OCR command. */
   function handleImageCropPointerUp(event: React.PointerEvent<HTMLDivElement>) {
-    if (!imageInput || !imageCropDrag) return;
-    const point = imagePreviewPoint(event);
-    const selection = imageSelectionFromPoints(imageCropDrag.startX, imageCropDrag.startY, point.x, point.y);
+    if (!imageInput || imageCropDrag?.pointerId !== event.pointerId) return;
+    const { x, y, width, height } = imagePreviewPoint(event);
+    const selection = boxFromPoints(imageCropDrag.startX * width, imageCropDrag.startY * height, x * width, y * height);
     setImageCropDrag(null);
-    setImageCropSelection(selection);
-    const region = imageSelectionToRegion(selection, imageInput.width, imageInput.height, event.currentTarget);
+    const region = selectionToRegion(selection, imageInput, width, height, 4);
     if (!region) {
-      setImageCropSelection(imageCropSelectionBeforeDragRef.current);
-      imageCropSelectionBeforeDragRef.current = null;
       if (selection.width >= 1 || selection.height >= 1) {
         workspace.setStatus(labels.selectedRegionTooSmall);
       }
       return;
     }
     setImageCrop(region);
-    imageCropSelectionBeforeDragRef.current = null;
     workspace.setStatus(labels.imageCropReady);
   }
 
   /** Restores the last committed crop when a pointer gesture is cancelled. */
-  function handleImageCropPointerCancel() {
-    setImageCropDrag(null);
-    setImageCropSelection(imageCropSelectionBeforeDragRef.current);
-    imageCropSelectionBeforeDragRef.current = null;
+  function handleImageCropPointerCancel(event: React.PointerEvent<HTMLDivElement>) {
+    if (imageCropDrag?.pointerId === event.pointerId) setImageCropDrag(null);
   }
 
   /** Clears a previously selected image crop without removing the image input. */
   function handleClearImageCrop() {
     setImageCrop(null);
-    setImageCropSelection(null);
-    imageCropSelectionBeforeDragRef.current = null;
+    setImageCropDrag(null);
     workspace.setStatus(labels.imageCropCleared);
   }
 
@@ -613,6 +525,7 @@ export function WorkspacePage() {
     const isCurrent = (id: number) => mountedRef.current && workspace.isTranslationCurrent(id);
     try {
       if (translateAfterOcr) {
+        const requestId = crypto.randomUUID();
         await runTranslationTask({
           id: runId,
           isCurrent,
@@ -622,12 +535,11 @@ export function WorkspacePage() {
             preprocessOptions: imagePreprocess,
             targetLang: workspace.targetLang,
             sourceLang: resolveSourceLang("", workspace.sourceLang),
-            requestId: crypto.randomUUID(),
+            requestId,
           }),
           apply: (result) => {
-            lastAutoTranslatedKeyRef.current = autoTranslateKey(result.source_text.trim(), resolveSourceLang(result.source_text, workspace.sourceLang) ?? AUTO_SOURCE_LANG, result.target_lang);
             workspace.setResultFromTranslation(result);
-            void publishResultSnapshot(result).catch(() => undefined);
+            confirmTranslation(result, requestId);
             workspace.setStatus(labels.imageTranslated);
             setImageSettingsOpen(false);
           },
@@ -640,7 +552,6 @@ export function WorkspacePage() {
           isCurrent,
           run: () => ocrImageRegion(input.dataUrl, bbox, imagePreprocess),
           apply: (result) => {
-            skipNextAutoTranslateRef.current = true;
             workspace.setOcrTextInput(result.source_text, "image", result.text_lines, true);
             workspace.setStatus(labels.imageOcrReady);
             setImageSettingsOpen(false);
@@ -660,10 +571,9 @@ export function WorkspacePage() {
     imageLoadIdRef.current += 1;
     setImageInput(null);
     setImageCrop(null);
-    setImageCropSelection(null);
+    setImageCropDrag(null);
     setImageViewerOpen(false);
     setImageSettingsOpen(false);
-    imageCropSelectionBeforeDragRef.current = null;
     workspace.setStatus(labels.ready);
   }
 
@@ -751,12 +661,9 @@ export function WorkspacePage() {
     const previousSourceText = workspace.snapshot.sourceText.trim() || workspace.textInput;
     const nextSourceLang = normalizeTargetLang(workspace.snapshot.targetLang || workspace.targetLang);
     const nextTargetLang = resolveSourceSpeechLang(previousSourceText, workspace.sourceLang);
-    const nextSourceRequestLang = resolveSourceLang(nextTextInput, nextSourceLang) ?? AUTO_SOURCE_LANG;
     stopSpeech();
     setActiveSpeechKey(null);
     void stopVoiceInput(false);
-    autoTranslatePendingRef.current = null;
-    lastAutoTranslatedKeyRef.current = autoTranslateKey(nextTextInput, nextSourceRequestLang, nextTargetLang);
     workspace.setSourceLang(nextSourceLang);
     workspace.setTargetLang(nextTargetLang);
     workspace.swapTextPanels({
@@ -1194,7 +1101,7 @@ export function WorkspacePage() {
               value={workspace.translating ? "" : workspace.snapshot.result}
               readOnly
             />
-            {!workspace.translating && !hasTranslationText && !translationError && (
+            {!workspace.translating && !hasTranslationText && !failedTranslation && (
               <div className="result-empty">
                 <span className="empty-pages" aria-hidden="true">
                   <i className="empty-page-back">A</i><i className="empty-page-front">文</i>
@@ -1222,9 +1129,9 @@ export function WorkspacePage() {
                 <div className="workspace-loading-bar" aria-hidden="true" />
               </div>
             ) : null}
-            {!workspace.translating && translationError && failedTranslation ? (
+            {!workspace.translating && failedTranslation ? (
               <div className="workspace-translation-error" role="alert">
-                <span>{translationError}</span>
+                <span>{failedTranslation.message}</span>
                 <IconTooltipButton
                   disabled={translateTextMutation.isPending}
                   label={labels.retryTranslation}
@@ -1264,19 +1171,20 @@ export function WorkspacePage() {
       </div>
     </section>
     {imageInput ? (
-      <Dialog open={imageViewerOpen} onOpenChange={setImageViewerOpen}>
+      <Dialog open={imageViewerOpen} onOpenChange={handleImageViewerOpenChange}>
         <DialogContent className="workspace-image-viewer-dialog">
           <DialogHeader>
             <DialogTitle>{labels.viewImage}</DialogTitle>
           </DialogHeader>
           <div
             className="workspace-image-viewer-surface"
-            style={{ aspectRatio: `${imageInput.width} / ${imageInput.height}` }}
+            style={{ "--image-ratio": imageInput.width / imageInput.height } as React.CSSProperties}
             aria-label={labels.imageCropSurface}
             onPointerDown={handleImageCropPointerDown}
             onPointerMove={handleImageCropPointerMove}
             onPointerUp={handleImageCropPointerUp}
             onPointerCancel={handleImageCropPointerCancel}
+            onLostPointerCapture={handleImageCropPointerCancel}
           >
             <img
               className="workspace-image-viewer-preview"
@@ -1288,15 +1196,7 @@ export function WorkspacePage() {
               }}
             />
             {imageCropSelection ? (
-              <span
-                className="workspace-image-crop-selection"
-                style={{
-                  left: imageCropSelection.x,
-                  top: imageCropSelection.y,
-                  width: imageCropSelection.width,
-                  height: imageCropSelection.height,
-                }}
-              />
+              <span className="workspace-image-crop-selection" style={imageCropSelection} />
             ) : null}
           </div>
           <p className="workspace-image-viewer-hint">{labels.imageCropHint}</p>
@@ -1311,7 +1211,7 @@ export function WorkspacePage() {
                 {labels.imageCropClear}
               </Button>
             ) : null}
-            <Button type="button" variant="secondary" onClick={() => setImageViewerOpen(false)}>
+            <Button type="button" variant="secondary" onClick={() => handleImageViewerOpenChange(false)}>
               {labels.closePreview}
             </Button>
           </DialogFooter>
@@ -1594,10 +1494,6 @@ function isScreenshotSelectionCancelled(error: unknown) {
   return errorMessage(error).includes("screenshot selection produced no image; status=0");
 }
 
-function autoTranslateKey(sourceText: string, sourceLang: string, targetLang: string) {
-  return `${sourceLang}\n${targetLang}\n${sourceText.trim()}`;
-}
-
 function visibleEnglishAccents(accents?: string[]): SpeechAccent[] {
   if (!accents) return ["american", "british"];
   return accents.filter((accent): accent is SpeechAccent => accent === "american" || accent === "british");
@@ -1624,63 +1520,15 @@ function isCjkCharacter(value: string) {
   return /[\u3400-\u9fff]/u.test(value);
 }
 
-/** Converts a pointer event into coordinates relative to the image preview surface. */
+/** 预览框与图片等大，将拖出图片的指针限制在边缘，缩放时按比例保留起点。 */
 function imagePreviewPoint(event: React.PointerEvent<HTMLDivElement>) {
-  const surface = event.currentTarget;
-  const surfaceRect = surface.getBoundingClientRect();
-  const imageElement = surface.querySelector("img");
-  const imageRect = imageElement?.getBoundingClientRect() ?? surfaceRect;
-  const imageLeft = clampNumber(imageRect.left - surfaceRect.left, 0, surfaceRect.width);
-  const imageTop = clampNumber(imageRect.top - surfaceRect.top, 0, surfaceRect.height);
-  const imageRight = clampNumber(imageRect.right - surfaceRect.left, imageLeft, surfaceRect.width);
-  const imageBottom = clampNumber(imageRect.bottom - surfaceRect.top, imageTop, surfaceRect.height);
-  // Keep the crop gesture inside the rendered image when object-fit adds letterboxing.
+  const { left, top, width, height } = event.currentTarget.getBoundingClientRect();
   return {
-    x: clampNumber(event.clientX - surfaceRect.left, imageLeft, imageRight),
-    y: clampNumber(event.clientY - surfaceRect.top, imageTop, imageBottom),
+    x: clampNumber((event.clientX - left) / width, 0, 1),
+    y: clampNumber((event.clientY - top) / height, 0, 1),
+    width,
+    height,
   };
-}
-
-/** Creates a normalized preview rectangle regardless of drag direction. */
-function imageSelectionFromPoints(startX: number, startY: number, endX: number, endY: number): ImageCropSelection {
-  return {
-    x: Math.min(startX, endX),
-    y: Math.min(startY, endY),
-    width: Math.abs(endX - startX),
-    height: Math.abs(endY - startY),
-  };
-}
-
-/** Maps a preview rectangle to intrinsic image pixels and rejects accidental clicks. */
-function imageSelectionToRegion(
-  selection: ImageCropSelection,
-  imageWidth: number,
-  imageHeight: number,
-  surface: HTMLElement,
-): Region | null {
-  const surfaceRect = surface.getBoundingClientRect();
-  const imageElement = surface.querySelector("img");
-  const imageRect = imageElement?.getBoundingClientRect() ?? surfaceRect;
-  const imageLeft = imageRect.left - surfaceRect.left;
-  const imageTop = imageRect.top - surfaceRect.top;
-  const imageRight = imageLeft + imageRect.width;
-  const imageBottom = imageTop + imageRect.height;
-  const clippedLeft = Math.max(selection.x, imageLeft);
-  const clippedTop = Math.max(selection.y, imageTop);
-  const clippedRight = Math.min(selection.x + selection.width, imageRight);
-  const clippedBottom = Math.min(selection.y + selection.height, imageBottom);
-  if (
-    clippedRight - clippedLeft < 4 ||
-    clippedBottom - clippedTop < 4 ||
-    imageRect.width <= 0 ||
-    imageRect.height <= 0
-  ) return null;
-  const left = clampNumber(Math.round((clippedLeft - imageLeft) * imageWidth / imageRect.width), 0, imageWidth);
-  const top = clampNumber(Math.round((clippedTop - imageTop) * imageHeight / imageRect.height), 0, imageHeight);
-  const right = clampNumber(Math.round((clippedRight - imageLeft) * imageWidth / imageRect.width), 0, imageWidth);
-  const bottom = clampNumber(Math.round((clippedBottom - imageTop) * imageHeight / imageRect.height), 0, imageHeight);
-  if (right <= left || bottom <= top) return null;
-  return { x: left, y: top, width: right - left, height: bottom - top };
 }
 
 /** Clamps a numeric value while keeping preview geometry finite. */

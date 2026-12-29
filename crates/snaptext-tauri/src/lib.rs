@@ -682,7 +682,15 @@ async fn translate_selection(
     Ok(record)
 }
 
-/// 翻译文字并保留来源和 OCR 元信息；受控请求由前端确认后再发布。
+/// 保留旧入口的历史记录格式，受控翻译在确认前还没有数据库编号。
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum TextTranslationResponse {
+    Pending(TranslationResult),
+    Saved(HistoryRecord),
+}
+
+/// 翻译文字并保留来源和 OCR 元信息，受控请求由前端确认后再保存和发布。
 #[tauri::command]
 #[allow(dead_code, clippy::too_many_arguments)]
 async fn translate_text(
@@ -694,9 +702,9 @@ async fn translate_text(
     source: Option<String>,
     text_lines: Option<Vec<TextLine>>,
     request_id: Option<String>,
-) -> Result<HistoryRecord> {
+) -> Result<TextTranslationResponse> {
     let source = parse_history_source(source.as_deref().unwrap_or("text"))?;
-    let record = translate_text_with_source_inner(
+    let result = prepare_text_translation(
         state.inner(),
         source_text,
         source,
@@ -705,22 +713,62 @@ async fn translate_text(
         text_lines.unwrap_or_default(),
     )
     .await?;
-    if should_publish_translation(request_id.as_deref()) {
+    if let Some(record) =
+        save_uncontrolled_translation(state.inner(), &result, request_id.as_deref())?
+    {
         remember_result_snapshot(&app, PinnedResultPayload::from(&record));
+        return Ok(TextTranslationResponse::Saved(record));
     }
-    Ok(record)
+    Ok(TextTranslationResponse::Pending(result))
 }
 
-/// 受控请求的迟到结果不能主动覆盖独立窗口；只有前端确认的结果可发布。
-fn should_publish_translation(request_id: Option<&str>) -> bool {
-    request_id.is_none()
+/// 只有无请求编号的旧入口需要立即保存，异步工作区请求等前端校验后再写入。
+fn save_uncontrolled_translation(
+    state: &AppState,
+    result: &TranslationResult,
+    request_id: Option<&str>,
+) -> Result<Option<HistoryRecord>> {
+    if request_id.is_some() {
+        return Ok(None);
+    }
+    save_translation(state, result, None).map(Some)
 }
 
-/// 发布主工作区已经确认仍有效的结果，只通知独立结果窗口。
+/// 让原生和工作区翻译共用同一份词典及 OCR 行数据。
+fn save_translation(
+    state: &AppState,
+    result: &TranslationResult,
+    request_id: Option<&str>,
+) -> Result<HistoryRecord> {
+    state
+        .history
+        .lock()
+        .map_err(|err| Error::History(err.to_string()))?
+        .insert_translation(
+            result.clone().into_history_record(),
+            &result.dictionary_entries,
+            &result.text_lines,
+            request_id,
+        )
+}
+
+/// 确认工作区当前结果并更新固钉窗口。旧调用只同步已有记录的快照。
 #[tauri::command]
 #[allow(dead_code)]
-fn publish_result_snapshot(app: AppHandle, snapshot: PinnedResultPayload) {
-    remember_result_snapshot(&app, snapshot);
+fn publish_result_snapshot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    snapshot: TranslationResult,
+    request_id: Option<String>,
+) -> Result<()> {
+    let payload = if let Some(id) = request_id {
+        let saved = save_translation(state.inner(), &snapshot, Some(&id))?;
+        PinnedResultPayload::from(&saved)
+    } else {
+        PinnedResultPayload::from(&snapshot)
+    };
+    remember_result_snapshot(&app, payload);
+    Ok(())
 }
 
 #[tauri::command]
@@ -768,7 +816,7 @@ async fn translate_image_base64(
     source_lang: Option<String>,
     request_id: Option<String>,
 ) -> Result<TranslationResult> {
-    let result = translate_base64_image_with_languages_inner(
+    let result = prepare_base64_image_translation(
         state.inner(),
         base64_png,
         HistorySource::Image,
@@ -778,7 +826,7 @@ async fn translate_image_base64(
         source_lang,
     )
     .await?;
-    if should_publish_translation(request_id.as_deref()) {
+    if save_uncontrolled_translation(state.inner(), &result, request_id.as_deref())?.is_some() {
         emit_result_translation(&app, &result);
     }
     Ok(result)
@@ -989,6 +1037,20 @@ async fn translate_text_with_source_inner(
     source_lang: Option<String>,
     text_lines: Vec<TextLine>,
 ) -> Result<HistoryRecord> {
+    let result =
+        prepare_text_translation(state, text, source, target_lang, source_lang, text_lines).await?;
+    save_translation(state, &result, None)
+}
+
+/// 只计算翻译结果，允许工作区丢弃已经取消或被新原文替代的请求。
+async fn prepare_text_translation(
+    state: &AppState,
+    text: String,
+    source: HistorySource,
+    target_lang: Option<String>,
+    source_lang: Option<String>,
+    text_lines: Vec<TextLine>,
+) -> Result<TranslationResult> {
     let text = normalize_selection_text_for_translation(text)?;
 
     let translator = {
@@ -1020,21 +1082,14 @@ async fn translate_text_with_source_inner(
     };
     let translation = translate_first_for_history(state, translator, request).await?;
 
-    let history = state
-        .history
-        .lock()
-        .map_err(|err| Error::History(err.to_string()))?;
-
-    history.insert_with_metadata(
-        NewHistoryRecord {
-            source,
-            source_text: text,
-            target_lang: target_lang.0,
-            translated_text: translation.translated_text,
-        },
-        &translation.dictionary_entries,
-        &text_lines,
-    )
+    Ok(TranslationResult {
+        source,
+        source_text: text,
+        target_lang: target_lang.0,
+        translated_text: translation.translated_text,
+        dictionary_entries: translation.dictionary_entries,
+        text_lines,
+    })
 }
 
 fn ensure_supported_target_lang_for_translation(target_lang: &Lang) -> Result<()> {
@@ -1327,7 +1382,7 @@ async fn translate_base64_image_inner(
     bbox: Option<snaptext_core::ocr::BBox>,
     preprocess_options: Option<ImagePreprocessOptions>,
 ) -> Result<TranslationResult> {
-    translate_base64_image_with_languages_inner(
+    let result = prepare_base64_image_translation(
         state,
         base64_png,
         source,
@@ -1336,11 +1391,13 @@ async fn translate_base64_image_inner(
         None,
         None,
     )
-    .await
+    .await?;
+    save_translation(state, &result, None)?;
+    Ok(result)
 }
 
-/// 解码图片后按请求语言执行 OCR 和翻译。
-async fn translate_base64_image_with_languages_inner(
+/// 解码图片后按请求语言执行 OCR 和翻译，由调用方决定保存时机。
+async fn prepare_base64_image_translation(
     state: &AppState,
     base64_png: String,
     source: HistorySource,
@@ -1356,8 +1413,7 @@ async fn translate_base64_image_with_languages_inner(
         image
     };
     let image = preprocess_image(image, preprocess_options.as_ref())?;
-    translate_dynamic_image_with_languages_inner(state, image, source, target_lang, source_lang)
-        .await
+    prepare_image_translation(state, image, source, target_lang, source_lang).await
 }
 
 /// 为系统截图入口沿用配置中的语言设置。
@@ -1366,11 +1422,13 @@ async fn translate_dynamic_image_inner(
     image: DynamicImage,
     source: HistorySource,
 ) -> Result<TranslationResult> {
-    translate_dynamic_image_with_languages_inner(state, image, source, None, None).await
+    let result = prepare_image_translation(state, image, source, None, None).await?;
+    save_translation(state, &result, None)?;
+    Ok(result)
 }
 
 /// 统一使用显式语言或配置默认值翻译 OCR 原文。
-async fn translate_dynamic_image_with_languages_inner(
+async fn prepare_image_translation(
     state: &AppState,
     image: DynamicImage,
     source: HistorySource,
@@ -1404,27 +1462,14 @@ async fn translate_dynamic_image_with_languages_inner(
         image_translate_request(&ocr_result.source_text, target, target_lang, source_lang);
     let target = request.target.clone();
     let translation = translate_first_for_history(state, translator, request).await?;
-    let translated_text = translation.translated_text;
-    let result = TranslationResult {
+    Ok(TranslationResult {
         source,
         source_text: ocr_result.source_text,
-        translated_text,
+        translated_text: translation.translated_text,
         target_lang: target.0,
         text_lines: ocr_result.text_lines,
         dictionary_entries: translation.dictionary_entries,
-    };
-    let history_record = result.clone().into_history_record();
-    state
-        .history
-        .lock()
-        .map_err(|err| Error::History(err.to_string()))?
-        .insert_with_metadata(
-            history_record,
-            &result.dictionary_entries,
-            &result.text_lines,
-        )?;
-
-    Ok(result)
+    })
 }
 
 /// 显式语言优先于配置；自动源语言保持为空交给服务端识别。

@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
+import verify_ocr_models
 from verify_ocr_models import REQUIRED_MODEL_FILES, sha256_file
 
 
@@ -74,7 +77,18 @@ def write_model_manifest(model_dir: Path, hashes: dict[str, str]) -> None:
     (model_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
+def check_smoke_engine(model_dir: Path) -> None:
+    """即使父进程指定 Vision，验收子进程也必须显式选择 Paddle 和待验证目录。"""
+    with patch.dict(os.environ, SNAPTEXT_OCR_ENGINE="vision"), patch.object(verify_ocr_models, "run") as run:
+        verify_ocr_models.main(["verify_ocr_models.py", str(model_dir)])
+        run.assert_called_once()
+        env = run.call_args.args[1]
+        if env.get("SNAPTEXT_OCR_ENGINE") != "paddle" or env.get("SNAPTEXT_OCR_MODEL_DIR") != str(model_dir.resolve()):
+            raise SystemExit("OCR smoke test must use Paddle with the requested model directory")
+
+
 def main() -> int:
+    """覆盖缺失、损坏和完整模型的校验分支。"""
     with tempfile.TemporaryDirectory(prefix="snaptext-ocr-models-") as temp:
         root = Path(temp)
         missing_dir = root / "missing"
@@ -101,6 +115,7 @@ def main() -> int:
 
         model_dir = root / "models"
         hashes = write_fake_models(model_dir)
+        check_smoke_engine(model_dir)
         no_manifest = run_verify(model_dir, "--require-sha256")
         assert_failure_contains(no_manifest, "Missing")
 

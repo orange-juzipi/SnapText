@@ -280,7 +280,7 @@ export type TextTranslationContext = {
   source?: string;
   /** 与原文匹配的 OCR 行坐标和置信度。 */
   textLines?: TextLine[];
-  /** 存在时禁止后端未经前端校验直接广播结果。 */
+  /** 标识需要工作区确认后才写历史并发布的请求。 */
   requestId?: string;
 };
 
@@ -290,6 +290,6 @@ export type ImageTranslationContext = {
   targetLang?: string;
   /** 用户明确选择的源语言；自动时省略。 */
   sourceLang?: string;
-  /** 存在时结果仅返回给发起任务。 */
+  /** 标识需要工作区确认后才写历史并发布的请求。 */
   requestId?: string;
 };

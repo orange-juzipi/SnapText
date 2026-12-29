@@ -16,11 +16,18 @@ use crate::{
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TranslationResult {
+    /// 原文来源，随工作区确认结果一并写入历史。
     pub source: HistorySource,
+    /// 本次实际提交的原文。
     pub source_text: String,
+    /// 翻译服务返回的译文。
     pub translated_text: String,
+    /// 解析自动语言后的实际目标语言。
     pub target_lang: String,
+    /// OCR 行坐标与置信度，兼容未携带该字段的旧结果快照。
+    #[serde(default)]
     pub text_lines: Vec<TextLine>,
+    /// 翻译服务同时返回的词典条目。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dictionary_entries: Vec<DictionaryEntry>,
 }
