@@ -45,7 +45,6 @@ export function AppShell() {
   const {
     setOcrTextInput,
     setPinned,
-    setResultFromHistory,
     setResultSnapshot,
     setResultFromTranslation,
     setOcrLoading,
@@ -131,7 +130,8 @@ export function AppShell() {
     register(tauriListen<HistoryRecord>(events.resultSelection, (event) => {
       if (disposed) return;
       ensureWorkspaceRoute();
-      setResultFromHistory(event.payload);
+      // 原生划词结果也以历史记录格式返回，接收新结果时保留用户当前的语言选择。
+      setResultSnapshot(event.payload);
       setStatus(liveContextRef.current.labels.textTranslated);
     }));
     register(tauriListen<SelectionTextPayload>(events.selectionText, (event) => {
@@ -243,7 +243,6 @@ export function AppShell() {
     setPinned,
     setOcrTextInput,
     setOcrLoading,
-    setResultFromHistory,
     setResultSnapshot,
     setResultFromTranslation,
     setStatus,

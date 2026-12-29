@@ -113,7 +113,11 @@ impl From<&HistoryRecord> for PinnedResultPayload {
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct VoiceInputPartialPayload {
+    /// 标识生成这条转写的听写会话，防止旧回调写入下一次录音。
+    pub session_id: String,
+    /// 本次识别的完整文本，包含先前的听写片段。
     pub text: String,
+    /// 识别器是否已确认最终结果。
     pub final_result: bool,
 }
 

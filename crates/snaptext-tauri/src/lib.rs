@@ -336,6 +336,7 @@ fn clear_history(state: State<'_, AppState>) -> Result<()> {
 
 #[derive(Debug, serde::Serialize)]
 struct VoiceInputResult {
+    /// 停止听写时原生识别器确认的最新文本。
     text: String,
 }
 
@@ -345,17 +346,27 @@ fn voice_input_supported() -> bool {
     cfg!(target_os = "macos")
 }
 
+/// 由工作台为新录音指定会话标识，旧调用方可省略。
 #[tauri::command]
 #[allow(dead_code)]
-fn start_voice_input(app: AppHandle, state: State<'_, AppState>, locale: String) -> Result<()> {
+fn start_voice_input(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    locale: String,
+    session_id: Option<String>,
+) -> Result<()> {
     speech::stop_for_window(&app, state.inner(), None);
-    voice_input::start_voice_input(state.inner(), app, locale)
+    voice_input::start_voice_input(state.inner(), app, locale, session_id.unwrap_or_default())
 }
 
+/// 关闭指定的听写会话并取回最终转写。
 #[tauri::command]
 #[allow(dead_code)]
-async fn stop_voice_input(state: State<'_, AppState>) -> Result<VoiceInputResult> {
-    let text = voice_input::stop_voice_input(state.inner()).await?;
+async fn stop_voice_input(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+) -> Result<VoiceInputResult> {
+    let text = voice_input::stop_voice_input(state.inner(), session_id.as_deref()).await?;
     Ok(VoiceInputResult { text })
 }
 
@@ -408,7 +419,10 @@ fn update_config(
             if !config.speech.enabled || config.speech != previous_config.speech {
                 speech::stop_for_window(&app, state.inner(), None);
             }
-            let _ = app.emit("snaptext://speech-config-changed", &config.speech);
+            // 固钉窗口和截图窗口可能被反复隐藏和复用，只发送变更通知，由各窗口读取已保存的配置。
+            if let Err(err) = app.emit("snaptext://config-changed", ()) {
+                tracing::warn!(error = %err, "failed to notify windows about configuration change");
+            }
             Ok(config)
         }
         Err(err) => {
@@ -554,6 +568,16 @@ async fn start_screenshot_overlay_with_restore(
     }
 }
 
+/// 截图窗口的单次选择优先。没有指定时读取当前偏好，读取失败仍可返回识别文字。
+fn should_translate_screenshot(state: &AppState, selected_mode: Option<bool>) -> bool {
+    selected_mode.unwrap_or_else(|| {
+        state
+            .config
+            .read()
+            .is_ok_and(|config| config.ui.auto_translate)
+    })
+}
+
 #[cfg(target_os = "macos")]
 async fn start_native_screenshot_selection_inner(
     app: &AppHandle,
@@ -571,20 +595,13 @@ async fn start_native_screenshot_selection_inner(
     let (payload, image) = capture?;
     emit_overlay_ocr_started(app, &payload.session_id, payload_to_full_region(&payload));
     match ocr_dynamic_image_inner(state, image).await {
-        Ok(result) => {
-            let translate_after_ocr = state
-                .config
-                .read()
-                .map(|config| config.ui.auto_translate)
-                .unwrap_or(true);
-            emit_overlay_ocr(
-                app,
-                &payload.session_id,
-                result,
-                payload_to_full_region(&payload),
-                translate_after_ocr,
-            )
-        }
+        Ok(result) => emit_overlay_ocr(
+            app,
+            &payload.session_id,
+            result,
+            payload_to_full_region(&payload),
+            should_translate_screenshot(state, None),
+        ),
         Err(err) => {
             emit_overlay_ocr_failed(
                 app,
@@ -897,7 +914,7 @@ async fn ocr_overlay_selection(
             &session.screenshot.session_id,
             result.clone(),
             bbox,
-            translate_after_ocr.unwrap_or(true),
+            should_translate_screenshot(state.inner(), translate_after_ocr),
         );
     }
     Ok(result)

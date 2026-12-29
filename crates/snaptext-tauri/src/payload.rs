@@ -2,7 +2,7 @@ use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::{DynamicImage, ImageFormat, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use snaptext_core::{Error, Result, ocr::MAX_IMAGE_PIXELS, screenshot::ImageMeta};
 
 const MAX_IMAGE_PAYLOAD_BYTES: usize = 25 * 1024 * 1024;
@@ -95,6 +95,7 @@ pub(crate) fn png_payload_to_image(base64_png: &str) -> Result<DynamicImage> {
     base64_image_to_dynamic_image(base64_png)
 }
 
+/// 将导入图片解码到与 WebView 预览一致的坐标系，再由调用方裁剪和增强。
 pub(crate) fn base64_image_to_dynamic_image(base64_image: &str) -> Result<DynamicImage> {
     let base64_image = image_payload_base64_segment(base64_image)?;
     if base64_image.is_empty() {
@@ -130,8 +131,13 @@ pub(crate) fn base64_image_to_dynamic_image(base64_image: &str) -> Result<Dynami
         )));
     }
 
-    let image = image::load_from_memory(&bytes)?;
-    validate_decoded_image_dimensions(&image)?;
+    let mut decoder = ImageReader::with_format(Cursor::new(bytes), format).into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    validate_image_dimensions(width, height)?;
+    // EXIF 旋转或镜像发生在用户框选之前，独立于裁剪后的手动旋转选项。
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
     Ok(image)
 }
 
@@ -146,17 +152,20 @@ pub(crate) fn max_base64_payload_chars() -> usize {
     MAX_IMAGE_PAYLOAD_BYTES.div_ceil(3) * 4
 }
 
+/// 对已载入的截图和经过增强的图片复用同一像素限制。
 pub(crate) fn validate_decoded_image_dimensions(image: &DynamicImage) -> Result<()> {
-    if image.width() == 0 || image.height() == 0 {
+    validate_image_dimensions(image.width(), image.height())
+}
+
+/// 在分配解码缓冲区前校验尺寸，方向变换不会改变像素总数。
+fn validate_image_dimensions(width: u32, height: u32) -> Result<()> {
+    if width == 0 || height == 0 {
         return Err(Error::Image("image cannot be empty".to_owned()));
     }
-    let pixels = u64::from(image.width()) * u64::from(image.height());
+    let pixels = u64::from(width) * u64::from(height);
     if pixels > MAX_IMAGE_PIXELS {
         return Err(Error::Image(format!(
-            "image is too large: {}x{} pixels. Crop or resize below {} pixels.",
-            image.width(),
-            image.height(),
-            MAX_IMAGE_PIXELS
+            "image is too large: {width}x{height} pixels. Crop or resize below {MAX_IMAGE_PIXELS} pixels."
         )));
     }
     Ok(())

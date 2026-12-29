@@ -16,6 +16,7 @@ import type {
 } from "@/lib/types";
 
 export const events = {
+  configChanged: "snaptext://config-changed",
   overlayScreenshot: "snaptext://overlay-screenshot",
   overlayTranslation: "snaptext://overlay-translation",
   overlayOcrStarted: "snaptext://overlay-ocr-started",
@@ -138,8 +139,8 @@ export function ocrScreenshotRegion(bbox: Region) {
   return tauriInvoke<OcrTextResult>("ocr_screenshot_region", { bbox });
 }
 
-/** 在指定截图会话内识别选区，后端会拒绝已失效的截图。 */
-export function ocrOverlaySelection(bbox: Region, translateAfterOcr = true, sessionId?: string) {
+/** 在指定截图会话内识别选区，省略单次翻译选项时由原生端读取最新偏好。 */
+export function ocrOverlaySelection(bbox: Region, translateAfterOcr?: boolean, sessionId?: string) {
   return tauriInvoke<OcrTextResult>("ocr_overlay_selection", { bbox, translateAfterOcr, sessionId });
 }
 
@@ -186,10 +187,12 @@ export function voiceInputSupported() {
   return tauriInvoke<boolean>("voice_input_supported");
 }
 
-export function startVoiceInput(locale: string) {
-  return tauriInvoke<void>("start_voice_input", { locale });
+/** 为原生听写分配本次录音的标识，后续事件和停止命令复用它。 */
+export function startVoiceInput(locale: string, sessionId: string) {
+  return tauriInvoke<void>("start_voice_input", { locale, sessionId });
 }
 
-export function stopVoiceInput() {
-  return tauriInvoke<VoiceInputResult>("stop_voice_input");
+/** 仅结束调用方启动的录音。 */
+export function stopVoiceInput(sessionId: string) {
+  return tauriInvoke<VoiceInputResult>("stop_voice_input", { sessionId });
 }

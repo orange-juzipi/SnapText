@@ -30,7 +30,9 @@ export function OverlayApp() {
   const screenshotVersionRef = useRef(0);
   const [processing, setProcessing] = useState(false);
   const [selection, setSelection] = useState<SelectionBox | null>(null);
-  const [translateAfterOcr, setTranslateAfterOcr] = useState(true);
+  // 每张截图默认遵循最新设置，当前选区的显式选择优先。
+  const [modeOverride, setModeOverride] = useState<boolean | null>(null);
+  const translateAfterOcr = modeOverride ?? (configQuery.data?.ui.auto_translate === true);
 
   /** 订阅截图刷新并读取初始截图，卸载后丢弃迟到的响应。 */
   useEffect(() => {
@@ -43,6 +45,7 @@ export function OverlayApp() {
       if (disposed) return;
       screenshotVersionRef.current += 1;
       setScreenshot(payload);
+      setModeOverride(null);
       dragRef.current = null;
       processingRef.current = false;
       setProcessing(false);
@@ -162,7 +165,7 @@ export function OverlayApp() {
               disabled={processing}
               variant={translateAfterOcr ? "ghost" : "primary"}
               className="text-white hover:bg-white/10"
-              onClick={() => setTranslateAfterOcr(false)}
+              onClick={() => setModeOverride(false)}
             >
               <ScanText size={14} />
               {labels.imageOcrOnly}
@@ -174,7 +177,7 @@ export function OverlayApp() {
               disabled={processing}
               variant={translateAfterOcr ? "primary" : "ghost"}
               className="text-white hover:bg-white/10"
-              onClick={() => setTranslateAfterOcr(true)}
+              onClick={() => setModeOverride(true)}
             >
               <Languages size={14} />
               {labels.imageOcrAndTranslate}

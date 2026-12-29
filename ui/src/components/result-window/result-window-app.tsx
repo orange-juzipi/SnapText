@@ -2,13 +2,14 @@ import type * as React from "react";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { Check, ChevronDown, Copy, LoaderCircle, Volume2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { events, getConfig, getResultSnapshot, unpinResultWindow } from "@/lib/api";
+import { events, getResultSnapshot, unpinResultWindow } from "@/lib/api";
 import { sourceLabel, targetLangLabel } from "@/lib/format";
 import { labelsForLanguage } from "@/lib/labels";
 import { resolveSourceSpeechLang } from "@/lib/language";
+import { useConfigQuery } from "@/lib/queries";
 import { isSpeechSupported, speakText, stopSpeech } from "@/lib/speech";
 import { copyText, tauriListen } from "@/lib/tauri";
-import type { AppConfig, DictionaryEntry, HistoryRecord, PinnedResultPayload, TranslationResult } from "@/lib/types";
+import type { DictionaryEntry, HistoryRecord, PinnedResultPayload, TranslationResult } from "@/lib/types";
 import { DictionaryPanel } from "@/components/dictionary-panel";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -28,8 +29,7 @@ export function ResultWindowApp() {
   const [result, setResult] = useState("");
   const [targetLang, setTargetLang] = useState("");
   const [dictionaryEntries, setDictionaryEntries] = useState<DictionaryEntry[]>([]);
-  const [config, setConfig] = useState<AppConfig | null>(null);
-  const latestSpeechConfigRef = useRef<AppConfig["speech"] | null>(null);
+  const { data: config, error: configError } = useConfigQuery();
   const [speechPreparing, setSpeechPreparing] = useState(false);
   const [activeSpeechKey, setActiveSpeechKey] = useState<string | null>(null);
   const labels = labelsForLanguage(config?.ui.language);
@@ -39,6 +39,13 @@ export function ResultWindowApp() {
   const hasTranslation = Boolean(result.trim());
   const copied = status === labels.resultCopied;
   const speechReady = Boolean(config) && isSpeechSupported(config?.speech);
+  const speechStatus = status === labels.speechStarted || status === labels.speechPreparing;
+  const showNotice = Boolean(configError) || (status && !copied && !speechStatus);
+
+  // 切换语言时清除上一种语言的临时反馈，避免“已复制”变成常驻通知。
+  useEffect(() => {
+    setStatus("");
+  }, [config?.ui.language]);
 
   /** 复制成功只短暂改变按钮图标，避免在小窗口中挤动正文。 */
   useEffect(() => {
@@ -47,20 +54,11 @@ export function ResultWindowApp() {
     return () => window.clearTimeout(timer);
   }, [copied]);
 
-  /** 同步主窗口的朗读配置，并释放迟到的监听注册结果。 */
+  /** 朗读配置变化时终止旧音频，窗口卸载时也释放播放器。 */
   useEffect(() => {
-    let disposed = false;
-    let cleanup: (() => void) | undefined;
-    void tauriListen<AppConfig["speech"]>("snaptext://speech-config-changed", (event) => {
-      if (disposed) return;
-      stopSpeech();
-      setActiveSpeechKey(null);
-      latestSpeechConfigRef.current = event.payload;
-      setConfig((current) => current ? { ...current, speech: event.payload } : current);
-    }).then((unlisten) => { if (disposed) unlisten(); else cleanup = unlisten; })
-      .catch((error) => { if (!disposed) setStatus(error instanceof Error ? error.message : String(error)); });
-    return () => { disposed = true; cleanup?.(); stopSpeech(); };
-  }, []);
+    setActiveSpeechKey(null);
+    return () => stopSpeech();
+  }, [config?.speech]);
 
   /** 恢复逻辑窗口尺寸，并在缩放换算后保存用户的新尺寸。 */
   useEffect(() => {
@@ -149,26 +147,6 @@ export function ResultWindowApp() {
     void initializeResultSync();
     return () => { disposed = true; unlisteners.forEach((unlisten) => unlisten()); };
   }, []);
-
-  /** 独立加载界面配置，并优先使用加载期间收到的新朗读设置。 */
-  useEffect(() => {
-    let disposed = false;
-    // 配置读取失败不能阻止结果快照显示，也不能回写已卸载的 StrictMode 实例。
-    void getConfig()
-      .then((nextConfig) => {
-        if (!disposed) setConfig({ ...nextConfig, speech: latestSpeechConfigRef.current ?? nextConfig.speech });
-      })
-      .catch((error) => { if (!disposed) setStatus(error instanceof Error ? error.message : String(error)); });
-    return () => { disposed = true; };
-  }, []);
-
-  /** 朗读不可用时终止旧播放并清除按钮激活状态。 */
-  useEffect(() => {
-    if (speechReady || !activeSpeechKey) return;
-    // 固钉窗口可能独立存在，配置关闭后也要停止已开始的朗读。
-    stopSpeech();
-    setActiveSpeechKey(null);
-  }, [activeSpeechKey, speechReady]);
 
   /** 三种结果共用同一阅读区，切换后回到新译文开头并保留原文展开偏好。 */
   function applySnapshot(snapshot: PinnedResultPayload) {
@@ -331,7 +309,9 @@ export function ResultWindowApp() {
           <X size={17} />
         </IconTooltipButton>
       </header>
-      <div role="status" className={!status || copied || status === labels.speechStarted || status === labels.speechPreparing ? "sr-only" : "reader-notice"}>{status}</div>
+      <div role="status" className={showNotice ? "reader-notice" : "sr-only"}>
+        {configError?.message ?? status}
+      </div>
       <div className="reader-body" ref={readerRef}>
         {hasTranslation && (
           <section className="reader-translation">

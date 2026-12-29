@@ -38,6 +38,8 @@ const MICROPHONE_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "macos")]
 pub(crate) struct VoiceInputSession {
+    /// 创建会话的工作台标识，迟到的停止请求只能关闭自己的录音。
+    session_id: String,
     /// 当前运行的本机音频采集引擎。
     engine: Retained<AVAudioEngine>,
     /// 接收麦克风缓冲区的语音识别请求。
@@ -72,7 +74,12 @@ struct VoiceInputRuntimeState {
 
 /// 授权后启动麦克风采集和系统语音识别，并保存会话资源。
 #[cfg(target_os = "macos")]
-pub(crate) fn start_voice_input(state: &AppState, app: AppHandle, locale: String) -> Result<()> {
+pub(crate) fn start_voice_input(
+    state: &AppState,
+    app: AppHandle,
+    locale: String,
+    session_id: String,
+) -> Result<()> {
     ensure_speech_authorized()?;
     ensure_microphone_authorized()?;
     let mut current = state
@@ -110,6 +117,7 @@ pub(crate) fn start_voice_input(state: &AppState, app: AppHandle, locale: String
     let runtime_state = Arc::new(Mutex::new(VoiceInputRuntimeState::default()));
     let handler_state = Arc::clone(&runtime_state);
     let handler_app = app.clone();
+    let handler_session_id = session_id.clone();
     let result_handler = RcBlock::new(
         move |result: *mut SFSpeechRecognitionResult, error: *mut objc2_foundation::NSError| {
             if let Some(error) = unsafe { error.as_ref() } {
@@ -134,7 +142,11 @@ pub(crate) fn start_voice_input(state: &AppState, app: AppHandle, locale: String
                     state.latest_final_text = text.clone();
                 }
             }
-            let payload = VoiceInputPartialPayload { text, final_result };
+            let payload = VoiceInputPartialPayload {
+                session_id: handler_session_id.clone(),
+                text,
+                final_result,
+            };
             if let Err(err) =
                 handler_app.emit_to(MAIN_WINDOW_LABEL, VOICE_INPUT_PARTIAL_EVENT, payload)
             {
@@ -167,6 +179,7 @@ pub(crate) fn start_voice_input(state: &AppState, app: AppHandle, locale: String
     }
 
     *current = Some(VoiceInputSession {
+        session_id,
         engine,
         request,
         task,
@@ -183,6 +196,7 @@ pub(crate) fn start_voice_input(
     _state: &crate::state::AppState,
     _app: tauri::AppHandle,
     _locale: String,
+    _session_id: String,
 ) -> Result<()> {
     Err(Error::Speech(
         "voice input is only supported on macOS".to_owned(),
@@ -191,12 +205,17 @@ pub(crate) fn start_voice_input(
 
 /// 停止采集并返回会话中最新的转写文本。
 #[cfg(target_os = "macos")]
-pub(crate) async fn stop_voice_input(state: &AppState) -> Result<String> {
+pub(crate) async fn stop_voice_input(state: &AppState, session_id: Option<&str>) -> Result<String> {
     let session = {
         let mut current = state
             .voice_input
             .lock()
             .map_err(|err| Error::Speech(err.to_string()))?;
+        if let (Some(expected), Some(active)) = (session_id, current.as_ref())
+            && expected != active.session_id
+        {
+            return Err(Error::Speech("voice input session has changed".to_owned()));
+        }
         current
             .take()
             .ok_or_else(|| Error::Speech("voice input is not recording".to_owned()))?
@@ -228,7 +247,10 @@ pub(crate) async fn stop_voice_input(state: &AppState) -> Result<String> {
 
 /// 在尚不支持语音输入的平台返回明确错误。
 #[cfg(not(target_os = "macos"))]
-pub(crate) async fn stop_voice_input(_state: &crate::state::AppState) -> Result<String> {
+pub(crate) async fn stop_voice_input(
+    _state: &crate::state::AppState,
+    _session_id: Option<&str>,
+) -> Result<String> {
     Err(Error::Speech(
         "voice input is only supported on macOS".to_owned(),
     ))

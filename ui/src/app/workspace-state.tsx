@@ -17,6 +17,18 @@ export type AppToast = {
   variant: "default" | "success" | "destructive";
 };
 
+/** 听写草稿与截图、划词、普通翻译共用同一个工作区，任何新任务都会使它失效。 */
+export type DictationDraft = {
+  /** 同时传给原生录音和转写事件的唯一标识。 */
+  sessionId: string;
+  /** 判断录音是否仍拥有当前输入框。 */
+  isCurrent: () => boolean;
+  /** 用本次完整转写更新原文，不触发翻译。 */
+  update: (transcript: string) => void;
+  /** 完成后返回是否写入了新文字，原生听写失败时传 null 保留草稿供手动校对。 */
+  finish: (transcript: string | null) => boolean;
+};
+
 type WorkspaceState = {
   /** 当前原文、译文和 OCR 复核信息。 */
   snapshot: WorkspaceSnapshot;
@@ -48,6 +60,8 @@ type WorkspaceState = {
   dismissToast: (id: string) => void;
   /** 更新原文，实际变化时使旧翻译失效。 */
   setTextInput: (value: string) => void;
+  /** 暂停原文的自动翻译，开始接收一次听写的中间结果。 */
+  beginDictation: () => DictationDraft;
   /** 更新 OCR 识别的加载状态。 */
   setOcrLoading: (value: boolean) => void;
   /** 更新源语言，实际变化时使旧翻译失效。 */
@@ -237,10 +251,8 @@ export function useWorkspaceController(): WorkspaceState {
     showToast(title, message, "destructive");
   }, [showToast]);
 
-  /** 原文或语言一旦改变，同时清除旧译文、词典和可操作的请求。 */
-  const invalidateTranslation = useCallback((editedText?: string) => {
-    cancelTranslation();
-    requestAutoTranslation();
+  /** 键盘编辑和听写采用相同的校对规则，原文改变后仍保留 OCR 来源与参考行。 */
+  const clearEditedResult = useCallback((editedText?: string) => {
     setLastRequest(null);
     setSnapshot((current) => {
       if (editedText !== undefined && !editedText.trim()) return emptySnapshot;
@@ -253,7 +265,14 @@ export function useWorkspaceController(): WorkspaceState {
         requiresReview: editedText === undefined && current.requiresReview,
       };
     });
-  }, [cancelTranslation, requestAutoTranslation]);
+  }, []);
+
+  /** 用户修改原文或语言后立即废弃旧请求，按最新输入重新排队。 */
+  const invalidateTranslation = useCallback((editedText?: string) => {
+    cancelTranslation();
+    requestAutoTranslation();
+    clearEditedResult(editedText);
+  }, [cancelTranslation, clearEditedResult, requestAutoTranslation]);
 
   /** 修改源语言时立即废弃使用旧设置的翻译请求。 */
   const setSourceLang = useCallback((value: string) => {
@@ -279,6 +298,40 @@ export function useWorkspaceController(): WorkspaceState {
     invalidateTranslation(value);
     setTextInputState(value);
   }, [invalidateTranslation]);
+
+  /** 一次听写只在停止后排队翻译。编辑、清空、切换语言和原生任务同步废弃旧草稿。 */
+  const beginDictation = useCallback((): DictationDraft => {
+    const hadPendingInput = autoTranslationId !== null && isTranslationCurrent(autoTranslationId);
+    cancelTranslation();
+    const id = translationEpochRef.current;
+    const baseText = currentInputRef.current.text;
+
+    /** 识别器每次给出整段文字，始终与录音开始前的原文拼接一次。 */
+    function update(transcript: string) {
+      if (!isTranslationCurrent(id) || !transcript.trim()) return;
+      const value = appendRecognizedText(baseText, transcript.trim());
+      if (value === currentInputRef.current.text) return;
+      currentInputRef.current.text = value;
+      setTextInputState(value);
+      clearEditedResult(value);
+    }
+
+    return {
+      sessionId: crypto.randomUUID(),
+      isCurrent: () => isTranslationCurrent(id),
+      update,
+      /** 空录音只恢复之前等待翻译的输入，避免重新提交已取消或已翻译的内容。 */
+      finish(transcript) {
+        if (!isTranslationCurrent(id)) return false;
+        if (transcript !== null) update(transcript);
+        const changed = currentInputRef.current.text !== baseText;
+        cancelTranslation();
+        const shouldTranslate = changed ? transcript !== null : hadPendingInput;
+        if (shouldTranslate) requestAutoTranslation();
+        return changed;
+      },
+    };
+  }, [autoTranslationId, cancelTranslation, clearEditedResult, isTranslationCurrent, requestAutoTranslation]);
 
   /** 原子替换当前结果，并结束此前仍在等待的翻译。 */
   const setResultSnapshot = useCallback(
@@ -335,11 +388,15 @@ export function useWorkspaceController(): WorkspaceState {
     setLastRequest({ source, source_text: sourceText });
   }, [cancelTranslation]);
 
-  /** 使用历史记录替换完整工作区结果。 */
-  const setResultFromHistory = useCallback(
-    (record: HistoryRecord) => setResultSnapshot(record),
-    [setResultSnapshot],
-  );
+  /** 打开历史时同步恢复下次重译的目标语言，未记录的源语言交给自动检测。 */
+  const setResultFromHistory = useCallback((record: HistoryRecord) => {
+    const target = normalizeTargetLang(record.target_lang?.trim() || AUTO_TARGET_LANG);
+    currentInputRef.current.sourceLang = AUTO_SOURCE_LANG;
+    currentInputRef.current.targetLang = target;
+    setSourceLangState(AUTO_SOURCE_LANG);
+    setTargetLangState(target);
+    setResultSnapshot({ ...record, target_lang: target });
+  }, [setResultSnapshot]);
 
   /** 将翻译返回值交给统一结果替换流程。 */
   const setResultFromTranslation = useCallback(
@@ -465,6 +522,7 @@ export function useWorkspaceController(): WorkspaceState {
       showError,
       dismissToast,
       setTextInput,
+      beginDictation,
       setOcrLoading,
       setSourceLang,
       setTargetLang,
@@ -487,6 +545,7 @@ export function useWorkspaceController(): WorkspaceState {
       clearResult,
     }),
     [
+      beginDictation,
       beginTranslation,
       autoTranslationId,
       requestAutoTranslation,
@@ -520,6 +579,15 @@ export function useWorkspaceController(): WorkspaceState {
       toasts,
     ],
   );
+}
+
+/** 保留听写前的内容，根据中英文和标点决定两段文字之间是否需要空格。 */
+function appendRecognizedText(baseText: string, transcript: string) {
+  const prefix = baseText.trimEnd();
+  if (!prefix) return transcript;
+  const joinDirectly = (/[\u3400-\u9fff]$/u.test(prefix) && /^[\u3400-\u9fff]/u.test(transcript))
+    || /[\s([{（《「『]$/u.test(prefix) || /^[,，.。!?！？;；:：)\]}）〉」』]/u.test(transcript);
+  return prefix + (joinDirectly ? "" : " ") + transcript;
 }
 
 /** 从应用容器中读取唯一的工作区状态。 */

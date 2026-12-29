@@ -57,7 +57,7 @@ import type {
   VoiceInputPartialPayload,
 } from "@/lib/types";
 import { runTranslationTask, translationContext } from "@/lib/translation-task";
-import { useWorkspaceState } from "@/app/workspace-state";
+import { useWorkspaceState, type DictationDraft } from "@/app/workspace-state";
 import { ProviderDialog } from "@/components/provider-settings";
 import { mergeProviderConfig, sanitizeProviderConfig } from "@/lib/translation-provider";
 import { DictionaryPanel } from "@/components/dictionary-panel";
@@ -80,6 +80,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 type SpeechAccent = "american" | "british";
+
+type VoiceSession = {
+  /** 记录本次听写拥有的原文及会话标识。 */
+  draft: DictationDraft;
+  /** 离开页面时可能仍在等待麦克风授权，成功启动后再释放录音。 */
+  started: Promise<void>;
+};
+
 /** 拖动过程只记录相对位置，取消时仍显示上次确认的原图选区。 */
 type ImageCropDrag = {
   /** 正在裁剪的指针，忽略其他手指或鼠标的事件。 */
@@ -121,13 +129,12 @@ export function WorkspacePage() {
   const pinMutation = usePinResultMutation();
   const [speechPreparing, setSpeechPreparing] = useState(false);
   const [activeSpeechKey, setActiveSpeechKey] = useState<string | null>(null);
-  const [voiceInputActive, setVoiceInputActive] = useState(false);
   const [voiceInputAvailable, setVoiceInputAvailable] = useState(false);
-  const [voiceInputStopping, setVoiceInputStopping] = useState(false);
+  const [voicePhase, setVoicePhase] = useState<"idle" | "starting" | "listening" | "stopping">("idle");
+  const voiceInputActive = voicePhase === "listening";
   const [providerDialogOpen, setProviderDialogOpen] = useState(false);
   const [providerSaveError, setProviderSaveError] = useState("");
   const [imageInput, setImageInput] = useState<ImageInput | null>(null);
-  const [imageProcessing, setImageProcessing] = useState(false);
   const [imageCrop, setImageCrop] = useState<Region | null>(null);
   const [imageCropDrag, setImageCropDrag] = useState<ImageCropDrag | null>(null);
   const imageCropSelection = imageCropDrag
@@ -156,17 +163,19 @@ export function WorkspacePage() {
   const failedTranslation = lastFailure && workspace.isTranslationCurrent(lastFailure.runId) ? lastFailure : null;
   const [draggingFile, setDraggingFile] = useState(false);
   const imageLoadIdRef = useRef(0);
+  // 文件读取可能跨越设置更改，粘贴处理前再核对一次当前选项。
+  const configRef = useRef(configQuery.data);
+  configRef.current = configQuery.data;
   const sourceTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   // 普通关闭时返回校对按钮，选择某行后则把键盘交给原文编辑器。
   const reviewReturnFocusRef = useRef<HTMLButtonElement | HTMLTextAreaElement | null>(null);
-  const voiceInputActiveRef = useRef(false);
-  const voiceInputBaseTextRef = useRef("");
-  const voiceInputDraftRef = useRef("");
-  const textInputRef = useRef(workspace.textInput);
+  const voiceSessionRef = useRef<VoiceSession | null>(null);
   // 防抖完成后仅保留待翻译的代次，真正执行时读取当时的原文和语言。
   const [debouncedTranslationId, setDebouncedTranslationId] = useState<number | null>(null);
   const mountedRef = useRef(false);
   const translationRunIdRef = useRef(0);
+  // 取消或被新任务替换时立即释放图片操作，迟到的请求不能改变新任务的按钮。
+  const imageProcessing = workspace.ocrLoading && workspace.isTranslationCurrent(translationRunIdRef.current);
   const detectedSourceLang = detectSourceLang(workspace.textInput);
   const sourceSpeechLang = resolveSourceSpeechLang(workspace.textInput, workspace.sourceLang);
   const speechReady =
@@ -194,12 +203,15 @@ export function WorkspacePage() {
     workspace.textInput.trim() &&
       workspace.snapshot.result.trim() &&
       !workspace.ocrLoading &&
-      !workspace.translating &&
-      !translateTextMutation.isPending,
+      !workspace.translating,
   );
-  const autoTranslateEnabled = configQuery.data?.ui.auto_translate ?? true;
+  // 配置尚未加载时允许手动操作，等确认开启自动翻译后才能发送输入内容。
+  const autoTranslateEnabled = configQuery.data?.ui.auto_translate === true;
+  const canAutoTranslate = autoTranslateEnabled && voicePhase === "idle"
+    && hasSourceText && !hasTranslationText && !workspace.snapshot.requiresReview;
   const showTranslateButton = !autoTranslateEnabled || workspace.snapshot.requiresReview;
-  const translationUnavailable = !hasSourceText || workspace.ocrLoading || workspace.translating || translateTextMutation.isPending;
+  const translationBusy = workspace.ocrLoading || workspace.translating;
+  const translationUnavailable = !hasSourceText || translationBusy;
   const recognizedLines = workspace.ocrLoading ? 0 : workspace.snapshot.textLines.length;
   const sourceStats = recognizedLines
     ? labels.ocrDetectedSummary.replace("{lines}", String(recognizedLines)).replace("{characters}", String(sourceCharacterCount))
@@ -215,13 +227,11 @@ export function WorkspacePage() {
   );
 
   useEffect(() => {
-    textInputRef.current = workspace.textInput;
-  }, [workspace.textInput]);
-
-  useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      imageLoadIdRef.current += 1;
+      void stopVoiceInput(false);
       // 离开页面只取消本页拥有的请求，不能取消刚由原生事件发起的新任务。
       if (translationRunIdRef.current > 0 && workspace.isTranslationCurrent(translationRunIdRef.current)) {
         workspace.cancelTranslation();
@@ -248,30 +258,27 @@ export function WorkspacePage() {
     };
   }, []);
 
+  // 用户编辑或新任务接管工作区时，草稿已同步失效，随后释放对应的麦克风。
   useEffect(() => {
-    voiceInputActiveRef.current = voiceInputActive;
-  }, [voiceInputActive]);
-
-  useEffect(() => {
-    return () => {
-      if (voiceInputActiveRef.current) {
-        void stopNativeVoiceInput().catch(() => undefined);
-      }
-    };
-  }, []);
+    const session = voiceSessionRef.current;
+    if (session && !session.draft.isCurrent()) void stopVoiceInput(false);
+  }, [workspace]);
 
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void tauriListen<VoiceInputPartialPayload>(events.voiceInputPartial, (event) => {
-      if (!voiceInputActiveRef.current) return;
-      applyVoiceInputPartial(event.payload.text);
+      const session = voiceSessionRef.current;
+      if (disposed || !session || event.payload.session_id !== session.draft.sessionId) return;
+      session.draft.update(event.payload.text);
     }).then((cleanup) => {
       if (disposed) {
         cleanup();
       } else {
         unlisten = cleanup;
       }
+    }).catch((error) => {
+      if (!disposed) workspace.showError(errorMessage(error));
     });
     return () => {
       disposed = true;
@@ -297,30 +304,23 @@ export function WorkspacePage() {
   useEffect(() => {
     setDebouncedTranslationId(null);
     const id = workspace.autoTranslationId;
-    if (id === null || !autoTranslateEnabled || !hasSourceText || hasTranslationText || workspace.snapshot.requiresReview) return;
+    if (id === null || !canAutoTranslate) return;
     const timeout = window.setTimeout(() => {
       if (workspace.isTranslationCurrent(id)) setDebouncedTranslationId(id);
     }, AUTO_TRANSLATE_DEBOUNCE_MS);
     return () => window.clearTimeout(timeout);
-  }, [
-    autoTranslateEnabled,
-    hasSourceText,
-    hasTranslationText,
-    workspace.snapshot.requiresReview,
-    workspace.autoTranslationId,
-    workspace.isTranslationCurrent,
-  ]);
+  }, [canAutoTranslate, workspace.autoTranslationId, workspace.isTranslationCurrent]);
 
   // 上一次 IPC 可能早于或晚于防抖结束。使用当前渲染的忙闲状态并校验代次，只消费最新输入。
   useEffect(() => {
     if (debouncedTranslationId === null || !workspace.isTranslationCurrent(debouncedTranslationId)) return;
-    if (!autoTranslateEnabled || workspace.ocrLoading || workspace.translating || translateTextMutation.isPending) return;
+    if (!canAutoTranslate || translationBusy || translateTextMutation.isPending) return;
     setDebouncedTranslationId(null);
     const sourceText = workspace.textInput.trim();
     const sourceLang = resolveSourceLang(sourceText, workspace.sourceLang) ?? AUTO_SOURCE_LANG;
     const targetLang = resolveTargetLang(sourceText, workspace.targetLang);
     void runTranslateText(sourceText, sourceLang, targetLang, "auto");
-  }, [debouncedTranslationId, autoTranslateEnabled, workspace.ocrLoading, workspace.translating, translateTextMutation.isPending]);
+  }, [debouncedTranslationId, canAutoTranslate, translationBusy, translateTextMutation.isPending]);
 
   /** Applies a translation only while its input and language context are still current. */
   async function runTranslateText(sourceText: string, sourceLang: string, targetLang: string, mode: "manual" | "auto") {
@@ -369,12 +369,14 @@ export function WorkspacePage() {
   function handleCancelTranslation() {
     if (!workspace.translating) return;
     workspace.cancelTranslation();
+    // 解除旧请求对自动翻译队列的占用。其迟到的响应仍由工作区代次拦截。
+    translateTextMutation.reset();
     workspace.setStatus(labels.translationCancelled);
   }
 
   /** Retries the last failed translation with the same resolved language pair. */
   function handleRetryTranslation() {
-    if (!failedTranslation || translateTextMutation.isPending) return;
+    if (!failedTranslation || translationUnavailable) return;
     void runTranslateText(
       failedTranslation.sourceText,
       failedTranslation.sourceLang,
@@ -384,7 +386,7 @@ export function WorkspacePage() {
   }
 
   /** Reads an image file, validates its MIME type, and stores a preview payload. */
-  async function loadImageFile(file: File, translateAfterLoad = false) {
+  async function loadImageFile(file: File, processAfterLoad = false) {
     if (imageProcessing) return;
     if (!file.type || !["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
       workspace.showError(labels.unsupportedImageType);
@@ -412,9 +414,10 @@ export function WorkspacePage() {
       setImageViewerOpen(false);
       setImageSettingsOpen(false);
       workspace.setStatus(labels.imageLoaded);
-      if (translateAfterLoad) {
-        // The newly loaded image has no crop yet; pass the explicit override before React commits state.
-        void handleImageProcess(true, nextImageInput, null);
+      if (processAfterLoad && configRef.current?.ocr.cloud_fallback === false) {
+        // 纯本机粘贴可立即识别。仅在粘贴和解码完成时均允许自动翻译才继续翻译。
+        const translate = autoTranslateEnabled && configRef.current.ui.auto_translate;
+        void handleImageProcess(translate, nextImageInput, null);
       }
     } catch (error) {
       if (loadId !== imageLoadIdRef.current) return;
@@ -515,55 +518,52 @@ export function WorkspacePage() {
     if (!input || imageProcessing) return;
     const runId = workspace.beginTranslation();
     translationRunIdRef.current = runId;
-    setImageProcessing(true);
     workspace.setOcrLoading(true);
     // OCR-only 模式仍拥有任务代次，但不显示翻译阶段的加载提示。
     if (!translateAfterOcr) workspace.setTranslating(false);
     workspace.setStatus(labels.imageProcessing);
     const crop = cropOverride === undefined ? imageCrop : cropOverride;
     const bbox = crop ?? { x: 0, y: 0, width: input.width, height: input.height };
-    const isCurrent = (id: number) => mountedRef.current && workspace.isTranslationCurrent(id);
-    try {
-      if (translateAfterOcr) {
-        const requestId = crypto.randomUUID();
-        await runTranslationTask({
-          id: runId,
-          isCurrent,
-          run: () => translateImageMutation.mutateAsync({
-            base64Png: input.dataUrl,
-            bbox,
-            preprocessOptions: imagePreprocess,
-            targetLang: workspace.targetLang,
-            sourceLang: resolveSourceLang("", workspace.sourceLang),
-            requestId,
-          }),
-          apply: (result) => {
-            workspace.setResultFromTranslation(result);
-            confirmTranslation(result, requestId);
-            workspace.setStatus(labels.imageTranslated);
-            setImageSettingsOpen(false);
-          },
-          fail: (error) => workspace.showError(errorMessage(error)),
-          finish: () => workspace.finishTranslation(runId),
-        });
-      } else {
-        await runTranslationTask({
-          id: runId,
-          isCurrent,
-          run: () => ocrImageRegion(input.dataUrl, bbox, imagePreprocess),
-          apply: (result) => {
-            workspace.setOcrTextInput(result.source_text, "image", result.text_lines, true);
-            workspace.setStatus(labels.imageOcrReady);
-            setImageSettingsOpen(false);
-          },
-          fail: (error) => workspace.showError(errorMessage(error)),
-          finish: () => workspace.finishTranslation(runId),
-        });
-      }
-    } finally {
-      // 这里只释放本页的按钮；全局加载状态必须由任务代次保护。
-      if (mountedRef.current) setImageProcessing(false);
+    const task = {
+      /** 纯识别和识别并翻译共用工作区的任务编号。 */
+      id: runId,
+      /** 离开页面和取消操作均让旧的图片任务失效。 */
+      isCurrent: (id: number) => mountedRef.current && workspace.isTranslationCurrent(id),
+      /** 只展示仍属于当前图片的错误。 */
+      fail: (error: unknown) => workspace.showError(errorMessage(error)),
+      /** 完成时同时释放识别与翻译状态。 */
+      finish: () => workspace.finishTranslation(runId),
+    };
+    if (!translateAfterOcr) {
+      await runTranslationTask({
+        ...task,
+        run: () => ocrImageRegion(input.dataUrl, bbox, imagePreprocess),
+        apply: (result) => {
+          workspace.setOcrTextInput(result.source_text, "image", result.text_lines, true);
+          workspace.setStatus(labels.imageOcrReady);
+          setImageSettingsOpen(false);
+        },
+      });
+      return;
     }
+    const requestId = crypto.randomUUID();
+    await runTranslationTask({
+      ...task,
+      run: () => translateImageMutation.mutateAsync({
+        base64Png: input.dataUrl,
+        bbox,
+        preprocessOptions: imagePreprocess,
+        targetLang: workspace.targetLang,
+        sourceLang: resolveSourceLang("", workspace.sourceLang),
+        requestId,
+      }),
+      apply: (result) => {
+        workspace.setResultFromTranslation(result);
+        confirmTranslation(result, requestId);
+        workspace.setStatus(labels.imageTranslated);
+        setImageSettingsOpen(false);
+      },
+    });
   }
 
   /** Clears the selected image while retaining any text the user has already edited. */
@@ -761,11 +761,13 @@ export function WorkspacePage() {
     }
   }
 
+  /** 录音启动期间同步占用会话，防止连续点击发出多个启动命令。 */
   async function handleToggleVoiceInput() {
     if (voiceInputActive) {
       await stopVoiceInput(true);
       return;
     }
+    if (voicePhase !== "idle" || voiceSessionRef.current) return;
     if (!voiceInputAvailable) {
       workspace.showError(labels.voiceInputUnsupported);
       return;
@@ -773,58 +775,54 @@ export function WorkspacePage() {
 
     stopSpeech();
     setActiveSpeechKey(null);
-    voiceInputBaseTextRef.current = textInputRef.current;
-    voiceInputDraftRef.current = "";
-
+    const draft = workspace.beginDictation();
+    const locale = nativeVoiceInputLocaleForLanguage(workspace.sourceLang, workspace.textInput, configQuery.data?.ui.language);
+    const session = { draft, started: startNativeVoiceInput(locale, draft.sessionId) };
+    voiceSessionRef.current = session;
+    setVoicePhase("starting");
     try {
-      await startNativeVoiceInput(nativeVoiceInputLocaleForLanguage(
-        workspace.sourceLang,
-        workspace.textInput,
-        configQuery.data?.ui.language,
-      ));
-      setVoiceInputActive(true);
+      await session.started;
+      if (voiceSessionRef.current !== session) return;
+      if (!draft.isCurrent()) {
+        await stopVoiceInput(false);
+        return;
+      }
+      setVoicePhase("listening");
       workspace.setStatus(labels.voiceInputListening);
     } catch (error) {
-      setVoiceInputActive(false);
-      workspace.showError(errorMessage(error));
+      if (voiceSessionRef.current !== session) return;
+      voiceSessionRef.current = null;
+      setVoicePhase("idle");
+      if (draft.isCurrent()) {
+        draft.finish(null);
+        workspace.showError(errorMessage(error));
+      }
     }
   }
 
+  /** 先拒收迟到的语音事件，再等待原生停止。仅主动停止且仍拥有输入框时提交最终文字。 */
   async function stopVoiceInput(appendResult: boolean) {
-    if (!voiceInputActiveRef.current) {
-      setVoiceInputActive(false);
-      return;
-    }
+    const session = voiceSessionRef.current;
+    if (!session) return;
+    voiceSessionRef.current = null;
+    const { draft } = session;
+    if (mountedRef.current) setVoicePhase("stopping");
     try {
-      setVoiceInputStopping(true);
       if (appendResult) workspace.setStatus(labels.voiceInputRecognizing);
-      const result = await stopNativeVoiceInput();
-      if (appendResult && result.text.trim() && !voiceInputDraftRef.current.trim()) {
-        applyVoiceInputPartial(result.text);
-      }
-      if (appendResult && textInputRef.current.trim()) {
-        workspace.setStatus(labels.voiceInputCompleted);
-      } else {
-        workspace.setStatus(labels.ready);
-      }
+      await session.started;
+      const result = await stopNativeVoiceInput(draft.sessionId);
+      if (!appendResult || !mountedRef.current || !draft.isCurrent()) return;
+      const changed = draft.finish(result.text);
+      workspace.setStatus(changed ? labels.voiceInputCompleted : labels.ready);
     } catch (error) {
-      if (appendResult) workspace.showError(errorMessage(error));
+      if (appendResult && mountedRef.current && draft.isCurrent()) {
+        draft.finish(null);
+        workspace.setStatus(labels.ready);
+        workspace.showError(errorMessage(error));
+      }
     } finally {
-      setVoiceInputActive(false);
-      voiceInputActiveRef.current = false;
-      voiceInputBaseTextRef.current = "";
-      voiceInputDraftRef.current = "";
-      setVoiceInputStopping(false);
+      if (mountedRef.current) setVoicePhase("idle");
     }
-  }
-
-  function applyVoiceInputPartial(transcript: string) {
-    const normalizedTranscript = transcript.trim();
-    if (!normalizedTranscript) return;
-    voiceInputDraftRef.current = normalizedTranscript;
-    const nextText = appendRecognizedText(voiceInputBaseTextRef.current, normalizedTranscript);
-    textInputRef.current = nextText;
-    workspace.setTextInput(nextText);
   }
 
   /** 根据文本语言和发音偏好生成各栏的朗读操作。 */
@@ -986,7 +984,7 @@ export function WorkspacePage() {
                 // Shift+Enter 保留换行；输入法正在组词时由系统处理回车。
                 if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
                 event.preventDefault();
-                if (!workspace.translating && !translateTextMutation.isPending) void handleTranslateText();
+                if (!translationBusy) void handleTranslateText();
               }}
               placeholder={workspace.ocrLoading ? labels.ocrSelectedRegion : labels.textInputPlaceholder}
               disabled={workspace.ocrLoading}
@@ -1020,7 +1018,7 @@ export function WorkspacePage() {
             <div className="pane-tools">
               {voiceInputAvailable && (
                 <IconTooltipButton
-                  disabled={workspace.translating || workspace.ocrLoading || voiceInputStopping}
+                  disabled={!voiceInputActive && (voicePhase !== "idle" || translationBusy)}
                   label={voiceInputActive ? labels.stopVoiceInput : labels.startVoiceInput}
                   onClick={handleToggleVoiceInput}
                   pressed={voiceInputActive}
@@ -1133,7 +1131,7 @@ export function WorkspacePage() {
               <div className="workspace-translation-error" role="alert">
                 <span>{failedTranslation.message}</span>
                 <IconTooltipButton
-                  disabled={translateTextMutation.isPending}
+                  disabled={translationUnavailable}
                   label={labels.retryTranslation}
                   onClick={handleRetryTranslation}
                   size="icon"
@@ -1497,27 +1495,6 @@ function isScreenshotSelectionCancelled(error: unknown) {
 function visibleEnglishAccents(accents?: string[]): SpeechAccent[] {
   if (!accents) return ["american", "british"];
   return accents.filter((accent): accent is SpeechAccent => accent === "american" || accent === "british");
-}
-
-function appendRecognizedText(currentText: string, transcript: string) {
-  const normalizedTranscript = transcript.trim();
-  if (!normalizedTranscript) return currentText;
-  const normalizedCurrent = currentText.trimEnd();
-  if (!normalizedCurrent) return normalizedTranscript;
-  // Keep voice dictation append-only so it does not overwrite typed or OCR source text.
-  return `${normalizedCurrent}${sourceTextJoiner(normalizedCurrent, normalizedTranscript)}${normalizedTranscript}`;
-}
-
-function sourceTextJoiner(currentText: string, transcript: string) {
-  const currentLast = Array.from(currentText).at(-1) ?? "";
-  const transcriptFirst = Array.from(transcript).at(0) ?? "";
-  if (isCjkCharacter(currentLast) && isCjkCharacter(transcriptFirst)) return "";
-  if (/[\s([{（《「『]$/u.test(currentLast) || /^[,，.。!?！？;；:：)\]}）〉」』]/u.test(transcriptFirst)) return "";
-  return " ";
-}
-
-function isCjkCharacter(value: string) {
-  return /[\u3400-\u9fff]/u.test(value);
 }
 
 /** 预览框与图片等大，将拖出图片的指针限制在边缘，缩放时按比例保留起点。 */

@@ -247,11 +247,16 @@ export type TranslationRequest = {
 };
 
 export type VoiceInputResult = {
+  /** 结束录音时原生识别器返回的完整文本。 */
   text: string;
 };
 
 export type VoiceInputPartialPayload = {
+  /** 产生此回调的原生听写会话。 */
+  session_id: string;
+  /** 识别器目前给出的完整转写。 */
   text: string;
+  /** 当前转写是否已经确认。 */
   final_result: boolean;
 };
 

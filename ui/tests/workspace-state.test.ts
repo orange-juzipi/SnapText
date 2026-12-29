@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createElement, useRef } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { WorkspaceStateProvider, useWorkspaceController, useWorkspaceState } from "../src/app/workspace-state";
+import { WorkspaceStateProvider, useWorkspaceController, useWorkspaceState, type DictationDraft } from "../src/app/workspace-state";
 
 type Workspace = ReturnType<typeof useWorkspaceController>;
 
@@ -140,6 +140,137 @@ test("cancelled input stays unqueued across page mounts until a new intent", () 
   );
   expect(resumed.autoTranslationId).not.toBeNull();
   expect(resumed.isTranslationCurrent(resumed.autoTranslationId!)).toBe(true);
+});
+
+/** 中途停顿只更新草稿，最终结果修正临时转写，并且只排队一次。 */
+test("dictation queues only the final transcript and ignores repeated completions", () => {
+  let draft: DictationDraft;
+  const completed = renderWorkspaceUpdates(
+    (state) => state.setTextInput("first"),
+    (state) => {
+      draft = state.beginDictation();
+      draft.update("second");
+    },
+    (state) => {
+      expect(state.textInput).toBe("first second");
+      expect(state.autoTranslationId).toBeNull();
+      draft.update("second third");
+    },
+    (state) => {
+      expect(state.textInput).toBe("first second third");
+      expect(state.autoTranslationId).toBeNull();
+      draft.finish("second, third.");
+      draft.finish("stale");
+      draft.update("late");
+    },
+  );
+  expect(completed.textInput).toBe("first second, third.");
+  expect(completed.autoTranslationId).not.toBeNull();
+  expect(completed.isTranslationCurrent(completed.autoTranslationId!)).toBe(true);
+});
+
+/** 原生停止未返回文字时保留最后的草稿，并保持中文和标点的拼接方式。 */
+test("empty final results keep the latest voice draft", () => {
+  for (const [prefix, transcript, expected] of [["你", "好", "你好"], ["hello", "!", "hello!"], ["hello", "world", "hello world"]]) {
+    const state = renderWorkspaceUpdates(
+      (workspace) => workspace.setTextInput(prefix),
+      (workspace) => {
+        const draft = workspace.beginDictation();
+        draft.update(transcript);
+        draft.finish("");
+      },
+    );
+    expect(state.textInput).toBe(expected);
+    expect(state.autoTranslationId).not.toBeNull();
+  }
+});
+
+/** 没有听到声音或用户拒绝授权时，恢复被打断的输入防抖，已取消的翻译保持取消。 */
+test("empty or failed dictation only resumes previously queued input", () => {
+  for (const transcript of ["", null]) {
+    const resumed = renderWorkspaceUpdates(
+      (state) => state.setTextInput("pending"),
+      (state) => expect(state.beginDictation().finish(transcript)).toBe(false),
+    );
+    expect(resumed.textInput).toBe("pending");
+    expect(resumed.autoTranslationId).not.toBeNull();
+    expect(resumed.isTranslationCurrent(resumed.autoTranslationId!)).toBe(true);
+
+    const cancelled = renderWorkspaceUpdates(
+      (state) => state.setTextInput("cancelled"),
+      (state) => state.cancelTranslation(),
+      (state) => state.beginDictation().finish(transcript),
+    );
+    expect(cancelled.autoTranslationId).toBeNull();
+  }
+});
+
+/** 给识别文字追加听写后仍可对照原来的行，识别报错时保留草稿供手动处理。 */
+test("dictation keeps OCR provenance and leaves failed partials for review", () => {
+  const lines = [{ text: "scan", confidence: 0.8, bbox: { x: 1, y: 2, width: 30, height: 8 } }];
+  const result = renderWorkspaceUpdates(
+    (state) => state.setOcrTextInput("scan", "image", lines, true),
+    (state) => {
+      const draft = state.beginDictation();
+      draft.update("more");
+      draft.finish(null);
+      draft.update("late");
+    },
+  );
+  expect(result.snapshot.sourceKind).toBe("image");
+  expect(result.snapshot.sourceText).toBe("scan");
+  expect(result.snapshot.textLines).toEqual(lines);
+  expect(result.textInput).toBe("scan more");
+  expect(result.autoTranslationId).toBeNull();
+});
+
+/** 人工编辑、清空和原生任务都可立即接管输入框，即使停止录音的响应尚未返回。 */
+test("a superseded recording cannot overwrite edited, cleared or selected text", () => {
+  const actions: Array<[(state: Workspace) => void, string]> = [
+    [(state) => state.setTextInput("edited"), "edited"],
+    [(state) => state.clearTextPanels(), ""],
+    [(state) => state.setOcrTextInput("selection", "selection"), "selection"],
+    [(state) => state.setOcrTextInput("recognized", "screenshot"), "recognized"],
+    [(state) => state.beginDictation().update("new"), "draft new"],
+  ];
+  for (const [replace, expected] of actions) {
+    const result = renderWorkspaceUpdates((state) => {
+      const old = state.beginDictation();
+      old.update("draft");
+      replace(state);
+      expect(old.isCurrent()).toBe(false);
+      old.update("late partial");
+      old.finish("late final");
+    });
+    expect(result.textInput).toBe(expected);
+    if (expected !== "edited") expect(result.autoTranslationId).toBeNull();
+  }
+});
+
+/** 历史重译始终使用记录里的目标语言，且恢复操作本身不会再提交翻译。 */
+test("opening history restores the language pair without queueing another request", () => {
+  for (const [stored, expected] of [["fr", "fr"], ["zh-CN", "zh_cn"], ["", "auto"]]) {
+    const restored = renderWorkspaceUpdates(
+      (state) => {
+        state.setSourceLang("ja");
+        state.setTargetLang("de");
+        state.setTextInput("old input");
+      },
+      (state) => state.setResultFromHistory({
+        id: 7, created_at: 42, source: "text", source_text: "apple", translated_text: "pomme", target_lang: stored,
+      }),
+      (state) => {
+        // 重新选中已恢复的语言也应保留这条译文。
+        state.setSourceLang("auto");
+        state.setTargetLang(expected);
+      },
+    );
+    expect(restored.sourceLang).toBe("auto");
+    expect(restored.targetLang).toBe(expected);
+    expect(restored.snapshot.targetLang).toBe(expected);
+    expect(restored.snapshot.result).toBe("pomme");
+    expect(restored.autoTranslationId).toBeNull();
+  }
 });
 
 /** 切换语言保留仅识别模式，第一次校对会排队，清空原文再丢弃行坐标。 */

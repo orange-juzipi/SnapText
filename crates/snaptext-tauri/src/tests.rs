@@ -287,6 +287,24 @@ async fn retranslate_result_text_rejects_oversized_source_text_before_provider_c
     assert!(err.to_string().contains("translation text is too long"));
 }
 
+/// 原生截图和截图窗口都遵循自动翻译设置，临时选择不会改动下次截图的默认值。
+#[test]
+fn screenshot_mode_follows_config_unless_overridden() {
+    let state = AppState::new(
+        AppConfig::default(),
+        HistoryStore::in_memory().expect("history store"),
+    )
+    .expect("app state");
+    for enabled in [false, true] {
+        state.config.write().expect("config").ui.auto_translate = enabled;
+        assert_eq!(
+            should_translate_screenshot(&state, Some(!enabled)),
+            !enabled
+        );
+        assert_eq!(should_translate_screenshot(&state, None), enabled);
+    }
+}
+
 #[test]
 fn update_config_persists_and_rebuilds_state() {
     let tempdir = tempfile::tempdir().expect("tempdir");
@@ -783,6 +801,35 @@ fn base64_image_loader_accepts_plan_image_formats() {
         assert_eq!(decoded.width(), 3);
         assert_eq!(decoded.height(), 2);
     }
+}
+
+/// 右半边为白色的横向像素按 EXIF 顺时针旋转后，白色必须落在竖图底部。
+#[test]
+fn jpeg_orientation_matches_preview_before_cropping() {
+    use image::{ImageEncoder, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
+
+    let pixels = RgbImage::from_fn(32, 16, |x, _| Rgb([if x < 16 { 0 } else { 255 }; 3]));
+    let mut bytes = Vec::new();
+    let mut encoder = JpegEncoder::new(&mut bytes);
+    // 小端 TIFF，唯一的 IFD 项是方向标签 0x0112，值 6 表示顺时针旋转 90 度。
+    let exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    encoder.set_exif_metadata(exif.to_vec()).expect("set EXIF");
+    encoder.encode_image(&pixels).expect("encode JPEG");
+    let payload = format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes));
+    let image = base64_image_to_dynamic_image(&payload).expect("decode portrait");
+    assert_eq!((image.width(), image.height()), (16, 32));
+    let bottom = crop_image(
+        &image,
+        snaptext_core::ocr::BBox {
+            x: 0,
+            y: 24,
+            width: 16,
+            height: 8,
+        },
+    )
+    .expect("crop bottom of portrait");
+    assert_eq!((bottom.width(), bottom.height()), (16, 8));
+    assert!(bottom.to_luma8().pixels().all(|pixel| pixel[0] > 240));
 }
 
 #[test]
