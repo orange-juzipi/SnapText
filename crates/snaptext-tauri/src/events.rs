@@ -40,6 +40,9 @@ pub struct OverlayOcrPayload {
     pub result: OcrTextResult,
     /// Whether the UI should start translation after showing the OCR text.
     pub translate_after_ocr: bool,
+    /// 明确的单次选择，主窗口据此区分跟随设置与强制翻译。
+    #[serde(default)]
+    pub mode_override: Option<bool>,
     /// Selected screen region in physical pixels.
     pub region: snaptext_core::ocr::BBox,
 }
@@ -48,6 +51,9 @@ pub struct OverlayOcrPayload {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct OverlayOcrStatusPayload {
+    /// 在截图失败时复用同一个单次模式。
+    #[serde(default)]
+    pub mode_override: Option<bool>,
     /// 本次截图的唯一会话标识。
     pub session_id: String,
     /// OCR 处理的实际截图区域。
@@ -83,9 +89,13 @@ pub struct PinnedResultPayload {
     /// Optional dictionary entries associated with the translation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dictionary_entries: Vec<DictionaryEntry>,
+    /// 原文对应的 OCR 行坐标和置信度，兼容旧版固钉快照。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_lines: Vec<snaptext_core::ocr::TextLine>,
 }
 
 impl From<&TranslationResult> for PinnedResultPayload {
+    /// 构建包含词典与识别行的完整快照。
     fn from(result: &TranslationResult) -> Self {
         Self {
             source: result.source.clone(),
@@ -93,11 +103,13 @@ impl From<&TranslationResult> for PinnedResultPayload {
             translated_text: result.translated_text.clone(),
             target_lang: result.target_lang.clone(),
             dictionary_entries: result.dictionary_entries.clone(),
+            text_lines: result.text_lines.clone(),
         }
     }
 }
 
 impl From<&HistoryRecord> for PinnedResultPayload {
+    /// 构建包含词典与识别行的完整快照。
     fn from(record: &HistoryRecord) -> Self {
         Self {
             source: record.source.clone(),
@@ -105,6 +117,7 @@ impl From<&HistoryRecord> for PinnedResultPayload {
             translated_text: record.translated_text.clone(),
             target_lang: record.target_lang.clone(),
             dictionary_entries: record.dictionary_entries.clone(),
+            text_lines: record.text_lines.clone(),
         }
     }
 }
@@ -237,8 +250,10 @@ pub(crate) fn emit_overlay_ocr_started(
     app: &AppHandle,
     session_id: &str,
     region: snaptext_core::ocr::BBox,
+    mode_override: Option<bool>,
 ) {
     let event = OverlayOcrStatusPayload {
+        mode_override,
         session_id: session_id.to_owned(),
         region,
         message: None,
@@ -257,6 +272,7 @@ pub(crate) fn emit_overlay_ocr_failed(
     error: &Error,
 ) {
     let event = OverlayOcrStatusPayload {
+        mode_override: None,
         session_id: session_id.to_owned(),
         region,
         message: Some(error.to_string()),
@@ -273,11 +289,13 @@ pub(crate) fn emit_overlay_ocr(
     result: OcrTextResult,
     region: snaptext_core::ocr::BBox,
     translate_after_ocr: bool,
+    mode_override: Option<bool>,
 ) {
     let event = OverlayOcrPayload {
         session_id: session_id.to_owned(),
         result,
         translate_after_ocr,
+        mode_override,
         region,
     };
     if let Err(err) = app.emit_to(MAIN_WINDOW_LABEL, OVERLAY_OCR_EVENT, event) {

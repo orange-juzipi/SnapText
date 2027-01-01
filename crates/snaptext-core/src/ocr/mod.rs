@@ -126,7 +126,7 @@ fn bbox_overlap_ratio(left: &BBox, right: &BBox) -> f32 {
     }
 }
 
-/// 合并本地识别框并按阅读顺序生成可翻译的原文。
+/// 按阅读顺序合并本地识别框，保留引擎返回的缩进、空行和行尾空白。
 pub fn aggregate_text(lines: &[TextLine]) -> String {
     let mut sorted = lines.to_vec();
     deduplicate_text_lines(&mut sorted);
@@ -134,7 +134,6 @@ pub fn aggregate_text(lines: &[TextLine]) -> String {
     sorted
         .into_iter()
         .map(|line| line.text)
-        .filter(|text| !text.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }

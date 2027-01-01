@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { runTranslationTask, translationContext } from "../src/lib/translation-task";
+import { ocrOverride, runTranslationTask, scheduleImmediateTranslation, shouldTranslateOcr, translationContext } from "../src/lib/translation-task";
 import type { WorkspaceSnapshot } from "../src/lib/types";
 
 /** 手动决定网络请求完成顺序，覆盖真实调用中可能出现的乱序。 */
@@ -75,4 +75,49 @@ test("translation context preserves source and only matching OCR coordinates", (
   expect(translationContext(snapshot, "recognized")).toEqual({ source: "screenshot", textLines: snapshot.textLines });
   expect(translationContext(snapshot, "corrected")).toEqual({ source: "screenshot", textLines: [] });
   expect(translationContext({ ...snapshot, sourceKind: "" }, "typed")).toEqual({ source: "text", textLines: [] });
+});
+
+/** 跟随模式检查两次开关，用户指定的单次模式优先，默认截图不传覆盖值。 */
+test("one-shot mode and both auto-translate checks control OCR", () => {
+  expect(ocrOverride("follow")).toBeUndefined();
+  expect(ocrOverride("only")).toBeFalse();
+  expect(ocrOverride("translate")).toBeTrue();
+  for (const start of [true, false]) {
+    for (const end of [true, false]) {
+      expect(shouldTranslateOcr("only", start, end)).toBeFalse();
+      expect(shouldTranslateOcr("translate", start, end)).toBeTrue();
+      expect(shouldTranslateOcr("follow", start, end)).toBe(start && end);
+    }
+  }
+});
+
+/** 划词或截图先于工作台挂载完成时，重挂载只发送一次，取消和换文都不再发送。 */
+test("route remount consumes the current native translation exactly once", async () => {
+  let current = 1;
+  const started: number[] = [];
+  /** 模拟挂载时任务的所有权检查和开始翻译时的同步抢占。 */
+  function mount(id: number) {
+    return scheduleImmediateTranslation(id, (task) => task === current, async () => {
+      started.push(id);
+      current += 1;
+    });
+  }
+
+  const cleanup = mount(1);
+  cleanup();
+  mount(1);
+  expect(started).toEqual([]);
+  await Promise.resolve();
+  expect(started).toEqual([1]);
+
+  const leave = mount(2);
+  leave();
+  await Promise.resolve();
+  expect(started).toEqual([1]);
+
+  mount(2);
+  current = 3;
+  mount(3);
+  await Promise.resolve();
+  expect(started).toEqual([1, 3]);
 });

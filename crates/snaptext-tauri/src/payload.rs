@@ -67,6 +67,9 @@ pub struct ScreenshotPayload {
     pub base64_png: String,
     /// Process-local screenshot identity serialized as text to avoid JavaScript precision loss.
     pub session_id: String,
+    /// 本次截图指定的翻译行为。省略时选区跟随全局开关。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate_after_ocr: Option<bool>,
 }
 
 impl ScreenshotPayload {
@@ -84,6 +87,7 @@ impl ScreenshotPayload {
                 path: None,
             },
             base64_png: STANDARD.encode(png),
+            translate_after_ocr: None,
             session_id: SCREENSHOT_SESSION_ID
                 .fetch_add(1, Ordering::Relaxed)
                 .to_string(),

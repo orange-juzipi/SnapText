@@ -3,15 +3,54 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result, ocr::TextLine, translate::DictionaryEntry};
 
+mod favorites;
+mod vocabulary;
+pub use favorites::{FavoriteKey, FavoriteKind};
+pub use vocabulary::{
+    VocabularyChange, VocabularyDraft, VocabularyEntry, VocabularyKey, VocabularyUpdate,
+};
+
 const MAX_HISTORY_RECORDS: usize = 500;
+const PAGE_SIZE: usize = 50;
+
+/// 以一为起点的分页结果，空列表也返回第一页。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Page<T> {
+    /// 当前页记录。
+    pub items: Vec<T>,
+    /// 满足所有条件的记录总数。
+    pub total: usize,
+    /// 按当前总数修正后的页码。
+    pub page: usize,
+    /// 每页最大记录数。
+    pub page_size: usize,
+}
+
+impl<T> Page<T> {
+    /// 删除末页或切换筛选后返回最近的有效页，先限制页码再计算偏移。
+    fn new(total: usize, page: usize, page_size: usize) -> Self {
+        Self {
+            items: Vec::new(),
+            total,
+            page: page.clamp(1, total.div_ceil(page_size).max(1)),
+            page_size,
+        }
+    }
+
+    /// 只有修正后的页码可用于数据库偏移。
+    fn offset(&self) -> usize {
+        (self.page - 1) * self.page_size
+    }
+}
 
 #[derive(Debug)]
 pub struct HistoryStore {
+    /// 历史、收藏和生词本共用同一个本地数据库连接。
     conn: Connection,
 }
 
@@ -49,9 +88,13 @@ pub enum HistorySource {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NewHistoryRecord {
+    /// 原文获取方式。
     pub source: HistorySource,
+    /// 保留格式的原文。
     pub source_text: String,
+    /// 实际目标语言。
     pub target_lang: String,
+    /// 已成功得到的译文。
     pub translated_text: String,
 }
 
@@ -157,7 +200,7 @@ impl HistoryStore {
         self.search_with_dates(query, source, None, None, limit)
     }
 
-    /// Returns recent records matching text, source, and an inclusive epoch-millisecond date range.
+    /// 旧列表接口和全量导出与分页共用同一组筛选条件和排序。
     pub fn search_with_dates(
         &self,
         query: Option<&str>,
@@ -171,41 +214,109 @@ impl HistoryStore {
             return Ok(Vec::new());
         }
 
-        let mut stmt = self.conn.prepare(
-            "SELECT id, created_at, source, source_text, target_lang, translated_text, dictionary_json, text_lines_json
-             FROM history
-             ORDER BY created_at DESC, id DESC
-             LIMIT ?1",
-        )?;
+        Ok(self
+            .history_window(query, source, created_after, created_before, 1, limit)?
+            .items)
+    }
 
-        let rows = stmt.query_map([MAX_HISTORY_RECORDS as i64], row_to_record)?;
-        let records = rows
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Error::from)?;
-        let query = query.map(str::trim).filter(|value| !value.is_empty());
+    /// 先匹配日期、来源及文字，再按稳定顺序读取当前页的详细数据。
+    pub fn search_history_page(
+        &self,
+        query: Option<&str>,
+        source: Option<&HistorySource>,
+        from: Option<i64>,
+        to: Option<i64>,
+        page: usize,
+    ) -> Result<Page<HistoryRecord>> {
+        self.history_window(query, source, from, to, page, PAGE_SIZE)
+    }
 
-        Ok(records
-            .into_iter()
-            .filter(|record| {
-                let matches_query = query.is_none_or(|query| {
-                    record
-                        .source_text
-                        .to_lowercase()
-                        .contains(&query.to_lowercase())
-                        || record
-                            .translated_text
-                            .to_lowercase()
-                            .contains(&query.to_lowercase())
-                });
-                let matches_source = source.is_none_or(|source| &record.source == source);
-                let matches_after =
-                    created_after.is_none_or(|created_at| record.created_at >= created_at);
-                let matches_before =
-                    created_before.is_none_or(|created_at| record.created_at <= created_at);
-                matches_query && matches_source && matches_after && matches_before
-            })
-            .take(limit)
-            .collect())
+    /// 最近 500 条以内用 Rust 做 Unicode 字面匹配，避免 SQLite LIKE 改写通配符。
+    fn history_window(
+        &self,
+        query: Option<&str>,
+        source: Option<&HistorySource>,
+        from: Option<i64>,
+        to: Option<i64>,
+        page: usize,
+        page_size: usize,
+    ) -> Result<Page<HistoryRecord>> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let keyword = query.unwrap_or_default().trim().to_lowercase();
+        let ids = {
+            let mut statement = transaction.prepare_cached(
+                "SELECT id, source_text, translated_text FROM (
+                    SELECT id, created_at, source, source_text, translated_text FROM history
+                    ORDER BY created_at DESC, id DESC LIMIT ?1
+                 )
+                 WHERE (?2 IS NULL OR source = ?2)
+                   AND (?3 IS NULL OR created_at >= ?3)
+                   AND (?4 IS NULL OR created_at <= ?4)
+                 ORDER BY created_at DESC, id DESC",
+            )?;
+            let mut rows = statement.query(params![
+                MAX_HISTORY_RECORDS as i64,
+                source.map(source_to_str),
+                from,
+                to
+            ])?;
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next()? {
+                if keyword.is_empty()
+                    || row.get::<_, String>(1)?.to_lowercase().contains(&keyword)
+                    || row.get::<_, String>(2)?.to_lowercase().contains(&keyword)
+                {
+                    ids.push(row.get::<_, i64>(0)?);
+                }
+            }
+            ids
+        };
+        let mut result = Page::new(ids.len(), page, page_size);
+        let offset = result.offset();
+        let selected = &ids[offset..(offset + page_size).min(ids.len())];
+        if !selected.is_empty() {
+            // 最多 500 个绑定值，一条查询按原排序读取当前页或完整导出所需的元信息。
+            let placeholders = vec!["?"; selected.len()].join(",");
+            let mut statement = transaction.prepare(&format!(
+                "SELECT id, created_at, source, source_text, target_lang, translated_text, dictionary_json, text_lines_json
+                 FROM history WHERE id IN ({placeholders}) ORDER BY created_at DESC, id DESC"
+            ))?;
+            result.items = statement
+                .query_map(params_from_iter(selected), row_to_record)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+        }
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    /// 长期保留的两个列表只取一页，计数和正文读取共享同一事务快照。
+    fn select_page<T>(
+        &self,
+        columns: &str,
+        from_where: &str,
+        ordering: &str,
+        filters: &[&dyn rusqlite::ToSql],
+        page: usize,
+        read: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Page<T>> {
+        // 查询片段仅由内部常量提供，所有用户输入都经绑定参数传递。
+        let transaction = self.conn.unchecked_transaction()?;
+        let count =
+            transaction.query_row(&format!("SELECT count(*) {from_where}"), filters, |row| {
+                row.get::<_, i64>(0)
+            })?;
+        let mut result = Page::new(count as usize, page, PAGE_SIZE);
+        let offset = result.offset() as i64;
+        let mut parameters = filters.to_vec();
+        parameters.push(&offset);
+        result.items = transaction
+            .prepare_cached(&format!(
+                "SELECT {columns} {from_where} ORDER BY {ordering} LIMIT {PAGE_SIZE} OFFSET ?"
+            ))?
+            .query_map(parameters.as_slice(), read)?
+            .collect::<rusqlite::Result<_>>()?;
+        transaction.commit()?;
+        Ok(result)
     }
 
     /// Deletes one history record; deleting an already absent id is idempotent.
@@ -226,6 +337,7 @@ impl HistoryStore {
 
     /// 兼容升级现有历史数据库，并保留旧记录的空元信息默认值。
     fn migrate(&self) -> Result<()> {
+        let transaction = self.conn.unchecked_transaction()?;
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS history (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -256,18 +368,20 @@ impl HistoryStore {
         self.conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_history_request_id ON history(request_id)",
         )?;
+        self.migrate_favorites()?;
+        self.migrate_vocabulary()?;
+        transaction.commit()?;
         Ok(())
     }
 
+    /// 确认翻译后按主键读回已保存的记录及元信息。
     fn get(&self, id: i64) -> Result<Option<HistoryRecord>> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT id, created_at, source, source_text, target_lang, translated_text, dictionary_json, text_lines_json
-                 FROM history
-                 WHERE id = ?1",
-                [id],
-                row_to_record,
-            )
+                 FROM history WHERE id = ?1",
+            )?
+            .query_row([id], row_to_record)
             .optional()
             .map_err(Into::into)
     }
@@ -283,6 +397,23 @@ impl HistoryStore {
         )?;
         Ok(())
     }
+}
+
+/// 收藏和生词使用相同的语言代码，对齐桌面端的中英文别名。
+fn canonical_language(input: &str) -> Result<String> {
+    let code = input.trim().to_ascii_lowercase().replace('_', "-");
+    let normalized = match code.as_str() {
+        "zh" | "zh-hans" | "zh-cn" => "zh_cn",
+        "zh-hant" | "zh-tw" => "zh_tw",
+        "iw" => "he",
+        "jw" => "jv",
+        "mni-mtei" => "mni-Mtei",
+        "" | "auto" | "und" => {
+            return Err(Error::History("a specific language is required".into()));
+        }
+        _ => &code,
+    };
+    Ok(normalized.to_owned())
 }
 
 /// 将数据库行及 JSON 元信息还原为完整历史记录。
@@ -630,6 +761,32 @@ mod tests {
         assert_eq!(store.recent(10).expect("records"), vec![next, first]);
     }
 
+    /// 模拟数据库在插入后报告失败，整次事务应回滚并允许按原请求编号重试。
+    #[test]
+    fn failed_write_rolls_back_before_idempotent_retry() {
+        let store = HistoryStore::in_memory().unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_save AFTER INSERT ON history
+             BEGIN SELECT RAISE(FAIL, 'history write interrupted'); END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .insert_translation(record(1), &[], &[], Some("save"))
+                .is_err()
+        );
+        assert!(store.recent(10).unwrap().is_empty());
+        store.conn.execute_batch("DROP TRIGGER fail_save").unwrap();
+        for _ in 0..2 {
+            store
+                .insert_translation(record(1), &[], &[], Some("save"))
+                .unwrap();
+        }
+        assert_eq!(store.recent(10).unwrap().len(), 1);
+    }
+
     /// 原有数据库升级后仍可读取旧记录，新记录的元信息跨重新打开保存。
     #[test]
     fn legacy_history_migrates_and_metadata_survives_reopen() {
@@ -682,5 +839,85 @@ mod tests {
         assert_eq!(restored[0].id, inserted.id);
         assert_eq!(restored[0].text_lines, vec![line]);
         assert_eq!(restored[0].dictionary_entries, vec![entry]);
+    }
+
+    /// 分页覆盖空列表、边界、末页删除、同毫秒排序和最大保留量。
+    #[test]
+    fn history_pages_clamp_to_retained_rows() {
+        let store = HistoryStore::in_memory().unwrap();
+        let last = || {
+            store
+                .search_history_page(None, None, None, None, usize::MAX)
+                .unwrap()
+        };
+        assert_eq!((last().page, last().total), (1, 0));
+        for index in 1..=501 {
+            store.insert(record(index)).unwrap();
+            if [1, 50, 51, 500, 501].contains(&index) {
+                let result = last();
+                let count = index.min(500);
+                assert_eq!(result.total, count);
+                assert_eq!(result.page, count.div_ceil(50));
+                assert_eq!(result.items.len(), (count - 1) % 50 + 1);
+            }
+        }
+        store
+            .conn
+            .execute("UPDATE history SET created_at = 123", [])
+            .unwrap();
+        assert_eq!(last().items.last().unwrap().id, 2);
+        store
+            .conn
+            .execute("DELETE FROM history WHERE id <= 50", [])
+            .unwrap();
+        assert_eq!(last().items.len(), 1);
+        store.delete(last().items[0].id).unwrap();
+        assert_eq!(last().page, 9);
+    }
+
+    /// 全量导出和三页数据相同，只读取当前页 JSON，通配符按普通字符处理。
+    #[test]
+    fn history_export_matches_literal_unicode_filter_across_pages() {
+        let store = HistoryStore::in_memory().unwrap();
+        for index in 0..127 {
+            let mut item = record(index);
+            item.translated_text = if index == 0 {
+                "ÄB".into()
+            } else {
+                "Ä%_".into()
+            };
+            store.insert(item).unwrap();
+        }
+        let query = Some("ä%_");
+        let all = store
+            .search_with_dates(query, None, None, None, 500)
+            .unwrap();
+        assert_eq!(all.len(), 126);
+        let mut paged = Vec::new();
+        for page in 1..=3 {
+            let result = store
+                .search_history_page(query, None, None, None, page)
+                .unwrap();
+            assert_eq!(result.total, 126);
+            paged.extend(result.items);
+        }
+        assert_eq!(paged, all);
+        store
+            .conn
+            .execute(
+                "UPDATE history SET dictionary_json = 'bad' WHERE id = 2",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store
+                .search_history_page(query, None, None, None, 1)
+                .is_ok()
+        );
+        assert!(
+            store
+                .search_history_page(query, None, None, None, 3)
+                .is_err()
+        );
     }
 }

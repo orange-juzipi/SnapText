@@ -6,6 +6,7 @@ import { WorkspaceStateProvider } from "@/app/workspace-state";
 import { events } from "@/lib/api";
 import { queryKeys, useConfigQuery } from "@/lib/queries";
 import { currentWindowKind, tauriListen } from "@/lib/tauri";
+import { refreshLibrary } from "@/lib/library";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 /** 为各窗口提供共享配置、工作台状态与提示层。 */
@@ -16,6 +17,7 @@ export function AppProviders({ children }: {
   return (
     <QueryClientProvider client={queryClient}>
       <ThemeSync />
+      <LibrarySync />
       <TooltipProvider delayDuration={250}>
         <WorkspaceStateProvider>{children}</WorkspaceStateProvider>
       </TooltipProvider>
@@ -63,5 +65,36 @@ function ThemeSync() {
     document.documentElement.lang = configQuery.data?.ui.language === "en" ? "en" : "zh-CN";
   }, [configQuery.data?.ui.theme, configQuery.data?.ui.language]);
 
+  return null;
+}
+
+/** 两个窗口只交换变更通知，数据重新从本地数据库读取。 */
+function LibrarySync() {
+  useEffect(() => {
+    if (currentWindowKind() === "overlay") return;
+    let disposed = false;
+    const listeners: Array<() => void> = [];
+
+    /** 注册成功后立即补查，避免错过首次读取期间的另一个窗口的写入。 */
+    async function subscribe(event: string, list: "favorites" | "vocabulary") {
+      /** 卸载后不再请求已关闭窗口中的列表。 */
+      function refresh() {
+        if (!disposed) void refreshLibrary(queryClient, list);
+      }
+      const unlisten = await tauriListen(event, refresh);
+      if (disposed) unlisten();
+      else {
+        listeners.push(unlisten);
+        refresh();
+      }
+    }
+
+    void subscribe(events.favoritesChanged, "favorites").catch(console.warn);
+    void subscribe(events.vocabularyChanged, "vocabulary").catch(console.warn);
+    return () => {
+      disposed = true;
+      listeners.forEach((stop) => stop());
+    };
+  }, []);
   return null;
 }

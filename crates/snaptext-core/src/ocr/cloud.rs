@@ -170,12 +170,8 @@ impl CloudOcrResponse {
             if !page.text.trim().is_empty() {
                 texts.push(page.text);
             } else {
-                texts.extend(
-                    page.lines
-                        .iter()
-                        .filter(|l| !l.text.trim().is_empty())
-                        .map(|l| l.text.clone()),
-                );
+                // 没有整页文本时，空行仍是原文排版的一部分，不参与坐标校对。
+                texts.extend(page.lines.iter().map(|line| line.text.clone()));
             }
             for line in page.lines {
                 if line.text.trim().is_empty() {
@@ -235,12 +231,13 @@ mod tests {
         let response: CloudOcrResponse = serde_json::from_str(
             r#"{"pages":[
             {"text":"第一行\n第二行","lines":[]},
-            {"text":"","lines":[{"text":"第三行"}]}
+            {"text":"","lines":[{"text":""},{"text":""},{"text":"  第三行  "}]}
         ]}"#,
         )
         .unwrap();
         let result = response.into_text_result(10, 10).unwrap();
-        assert_eq!(result.source_text, "第一行\n第二行\n第三行");
+        assert_eq!(result.source_text, "第一行\n第二行\n\n\n  第三行  ");
+        assert_eq!(result.text_lines.len(), 1);
         assert_eq!(result.text_lines[0].bbox.width, 0);
         assert!(
             CloudOcrResponse { pages: vec![] }

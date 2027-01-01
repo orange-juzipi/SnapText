@@ -20,6 +20,8 @@ mod events;
 mod hotkey_policy;
 #[cfg(not(test))]
 mod hotkeys;
+#[cfg_attr(test, allow(dead_code))]
+mod library;
 mod model;
 mod payload;
 mod screenshots;
@@ -175,6 +177,16 @@ pub fn run_tauri(config: AppConfig, history: HistoryStore) -> Result<()> {
             speech::start_cloud_speech,
             get_history,
             search_history,
+            library::search_history_page,
+            library::export_history,
+            library::search_favorites,
+            library::set_favorite,
+            library::get_favorite_states,
+            library::search_vocabulary,
+            library::add_vocabulary,
+            library::update_vocabulary,
+            library::delete_vocabulary,
+            library::get_vocabulary_states,
             delete_history,
             clear_history,
             get_config,
@@ -529,42 +541,46 @@ async fn screenshot_region(
 
 #[tauri::command]
 #[allow(dead_code)]
+/// 启动一次截图并将可选的识别模式绑定到本次选区。
 async fn start_screenshot_overlay(
     app: AppHandle,
     state: State<'_, AppState>,
+    translate_after_ocr: Option<bool>,
 ) -> Result<ScreenshotPayload> {
-    start_screenshot_overlay_inner(&app, state.inner()).await
+    start_screenshot_overlay_with_restore(&app, state.inner(), false, translate_after_ocr).await
 }
 
-async fn start_screenshot_overlay_inner(
-    app: &AppHandle,
-    state: &AppState,
-) -> Result<ScreenshotPayload> {
-    start_screenshot_overlay_with_restore(app, state, false).await
-}
-
+/// 全局快捷键每次都跟随当前的自动翻译设置。
 #[cfg(not(test))]
 pub(crate) async fn start_screenshot_overlay_from_hotkey_inner(
     app: &AppHandle,
     state: &AppState,
 ) -> Result<ScreenshotPayload> {
-    start_screenshot_overlay_with_restore(app, state, true).await
+    start_screenshot_overlay_with_restore(app, state, true, None).await
 }
 
+/// 将截图入口的单次选项交给平台截图实现。
 async fn start_screenshot_overlay_with_restore(
     app: &AppHandle,
     state: &AppState,
     force_restore_main_window: bool,
+    mode_override: Option<bool>,
 ) -> Result<ScreenshotPayload> {
     #[cfg(target_os = "macos")]
     {
-        return start_native_screenshot_selection_inner(app, state, force_restore_main_window)
-            .await;
+        return start_native_screenshot_selection_inner(
+            app,
+            state,
+            force_restore_main_window,
+            mode_override,
+        )
+        .await;
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        start_webview_screenshot_overlay_inner(app, state, force_restore_main_window).await
+        start_webview_screenshot_overlay_inner(app, state, force_restore_main_window, mode_override)
+            .await
     }
 }
 
@@ -578,11 +594,13 @@ fn should_translate_screenshot(state: &AppState, selected_mode: Option<bool>) ->
     })
 }
 
+/// 由系统截图工具框选，识别前后分别校验当前开关。
 #[cfg(target_os = "macos")]
 async fn start_native_screenshot_selection_inner(
     app: &AppHandle,
     state: &AppState,
     force_restore_main_window: bool,
+    mode_override: Option<bool>,
 ) -> Result<ScreenshotPayload> {
     let restore_main_window = force_restore_main_window || main_window_is_visible(app);
     hide_overlay_window(app)?;
@@ -593,14 +611,21 @@ async fn start_native_screenshot_selection_inner(
     restore_main_window_if_needed(app, restore_main_window)?;
 
     let (payload, image) = capture?;
-    emit_overlay_ocr_started(app, &payload.session_id, payload_to_full_region(&payload));
+    let should_translate = should_translate_screenshot(state, mode_override);
+    emit_overlay_ocr_started(
+        app,
+        &payload.session_id,
+        payload_to_full_region(&payload),
+        mode_override,
+    );
     match ocr_dynamic_image_inner(state, image).await {
         Ok(result) => emit_overlay_ocr(
             app,
             &payload.session_id,
             result,
             payload_to_full_region(&payload),
-            should_translate_screenshot(state, None),
+            should_translate && should_translate_screenshot(state, mode_override),
+            mode_override,
         ),
         Err(err) => {
             emit_overlay_ocr_failed(
@@ -609,17 +634,19 @@ async fn start_native_screenshot_selection_inner(
                 payload_to_full_region(&payload),
                 &err,
             );
-            return Err(err);
+            // 识别错误已按会话发送，避免旧命令的拒绝在新工作区重复报错。
         }
     }
     Ok(payload)
 }
 
+/// Windows 和 Linux 每次创建新截图时重置选区窗口的单次模式。
 #[cfg(not(target_os = "macos"))]
 async fn start_webview_screenshot_overlay_inner(
     app: &AppHandle,
     state: &AppState,
     force_restore_main_window: bool,
+    mode_override: Option<bool>,
 ) -> Result<ScreenshotPayload> {
     let restore_main_window = force_restore_main_window || main_window_is_visible(app);
     let cursor = app
@@ -629,7 +656,7 @@ async fn start_webview_screenshot_overlay_inner(
     hide_main_window(app)?;
     // 等待主窗口从合成器里消失，避免 overlay 背景截图把 SnapText 自己截进去。
     tokio::time::sleep(Duration::from_millis(MAIN_WINDOW_HIDE_SETTLE_MS)).await;
-    let payload = match screenshot_full_inner_at(state, Some(capture_point)).await {
+    let mut payload = match screenshot_full_inner_at(state, Some(capture_point)).await {
         Ok(payload) => payload,
         Err(err) => {
             restore_main_window_if_needed(app, restore_main_window)?;
@@ -637,6 +664,7 @@ async fn start_webview_screenshot_overlay_inner(
         }
     };
 
+    payload.translate_after_ocr = mode_override;
     {
         let mut pending = state
             .pending_overlay
@@ -721,6 +749,12 @@ async fn translate_text(
     request_id: Option<String>,
 ) -> Result<TextTranslationResponse> {
     let source = parse_history_source(source.as_deref().unwrap_or("text"))?;
+    // 旧划词入口直接接收系统文本。工作台中的划词在采集时已经清理，随后可能经过校对。
+    let source_text = if source == HistorySource::Selection && request_id.is_none() {
+        normalize_selection_text_for_translation(source_text)?
+    } else {
+        source_text
+    };
     let result = prepare_text_translation(
         state.inner(),
         source_text,
@@ -777,14 +811,31 @@ fn publish_result_snapshot(
     state: State<'_, AppState>,
     snapshot: TranslationResult,
     request_id: Option<String>,
+    save_only: Option<bool>,
 ) -> Result<()> {
-    let payload = if let Some(id) = request_id {
-        let saved = save_translation(state.inner(), &snapshot, Some(&id))?;
-        PinnedResultPayload::from(&saved)
-    } else {
-        PinnedResultPayload::from(&snapshot)
-    };
-    remember_result_snapshot(&app, payload);
+    confirm_workspace_result(
+        state.inner(),
+        &snapshot,
+        request_id.as_deref(),
+        save_only.unwrap_or_default(),
+        |payload| remember_result_snapshot(&app, payload),
+    )
+}
+
+/// 固钉窗口跟随当前已确认译文。写入失败时保留该译文，保存重试只操作历史数据库。
+fn confirm_workspace_result(
+    state: &AppState,
+    snapshot: &TranslationResult,
+    request_id: Option<&str>,
+    save_only: bool,
+    publish: impl FnOnce(PinnedResultPayload),
+) -> Result<()> {
+    if !save_only {
+        publish(PinnedResultPayload::from(snapshot));
+    }
+    if let Some(id) = request_id {
+        save_translation(state, snapshot, Some(id))?;
+    }
     Ok(())
 }
 
@@ -893,7 +944,7 @@ async fn ocr_screenshot_region(
     ocr_screenshot_region_inner(state.inner(), bbox).await
 }
 
-/// Recognizes the selected screenshot only while its overlay session remains current.
+/// 识别当前截图会话的选区，发出结果时再次核对截图会话和翻译偏好。
 #[tauri::command]
 #[allow(dead_code)]
 async fn ocr_overlay_selection(
@@ -907,6 +958,8 @@ async fn ocr_overlay_selection(
     hide_overlay_window(&app)?;
     restore_main_window_if_needed(&app, session.restore_main_window)?;
 
+    let mode = translate_after_ocr.or(session.screenshot.translate_after_ocr);
+    let should_translate = should_translate_screenshot(state.inner(), mode);
     let result = ocr_overlay_selection_inner(state.inner(), &session.screenshot, bbox).await?;
     if overlay_session_is_current(state.inner(), &session.screenshot.session_id)? {
         emit_overlay_ocr(
@@ -914,7 +967,8 @@ async fn ocr_overlay_selection(
             &session.screenshot.session_id,
             result.clone(),
             bbox,
-            should_translate_screenshot(state.inner(), translate_after_ocr),
+            should_translate && should_translate_screenshot(state.inner(), mode),
+            mode,
         );
     }
     Ok(result)
@@ -1054,6 +1108,12 @@ async fn translate_text_with_source_inner(
     source_lang: Option<String>,
     text_lines: Vec<TextLine>,
 ) -> Result<HistoryRecord> {
+    // 兼容旧的非工作台文本调用约定。
+    let text = if source == HistorySource::Text {
+        text.trim().to_owned()
+    } else {
+        text
+    };
     let result =
         prepare_text_translation(state, text, source, target_lang, source_lang, text_lines).await?;
     save_translation(state, &result, None)
@@ -1068,7 +1128,10 @@ async fn prepare_text_translation(
     source_lang: Option<String>,
     text_lines: Vec<TextLine>,
 ) -> Result<TranslationResult> {
-    let text = normalize_selection_text_for_translation(text)?;
+    // 工作台的原文用于收藏和行定位，只检查空白，不重排用户已经校对过的内容。
+    if text.trim().is_empty() {
+        return Err(Error::Translate("selected text cannot be empty".to_owned()));
+    }
 
     let translator = {
         state

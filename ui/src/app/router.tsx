@@ -17,13 +17,25 @@ const historyRoute = createRoute({
   component: lazyRouteComponent(() => import("@/routes/history"), "HistoryPage"),
 });
 
+const favoritesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/favorites",
+  component: lazyRouteComponent(() => import("@/routes/favorites"), "FavoritesPage"),
+});
+
+const vocabularyRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/vocabulary",
+  component: lazyRouteComponent(() => import("@/routes/vocabulary"), "VocabularyPage"),
+});
+
 const settingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings",
   component: lazyRouteComponent(() => import("@/routes/settings"), "SettingsPage"),
 });
 
-const routeTree = rootRoute.addChildren([indexRoute, historyRoute, settingsRoute]);
+const routeTree = rootRoute.addChildren([indexRoute, historyRoute, favoritesRoute, vocabularyRoute, settingsRoute]);
 
 export const router = createRouter({ routeTree });
 

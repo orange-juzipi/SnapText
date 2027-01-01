@@ -619,6 +619,7 @@ pub fn validate_translate_response_texts(
     Ok(())
 }
 
+/// 与工作台采用相同的中英自动目标规则，保留用户明确指定的目标语言。
 pub fn resolve_auto_target_lang(text: &str, target: Lang) -> Lang {
     if !is_auto_lang(&target) {
         return target;
@@ -828,9 +829,20 @@ fn target_is_not_chinese(target: &Lang) -> bool {
     value != "zh" && value != "zh_cn" && value != "zh-cn" && value != "zh_tw" && value != "zh-tw"
 }
 
+/// 先识别日语假名、韩文字母，避免共享汉字误导目标语言和云端源语言。
 fn contains_chinese(text: &str) -> bool {
-    text.chars()
-        .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch))
+    let mut has_han = false;
+    for ch in text.chars() {
+        match ch {
+            '\u{3040}'..='\u{30ff}'
+            | '\u{1100}'..='\u{11ff}'
+            | '\u{3130}'..='\u{318f}'
+            | '\u{ac00}'..='\u{d7af}' => return false,
+            '\u{3400}'..='\u{9fff}' => has_han = true,
+            _ => {}
+        }
+    }
+    has_han
 }
 
 /// 构造官方单条纯文本翻译提示，避免模型回显 JSON 请求结构。

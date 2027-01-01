@@ -146,6 +146,7 @@ export const GOOGLE_TRANSLATE_LANGUAGES: GoogleTranslateLanguage[] = [
   { code: "zu", englishName: "Zulu", chineseName: "祖鲁语", nativeName: "IsiZulu" },
 ];
 
+/** 将语言别名和不同大小写的文字系统代码映射回语言选择器使用的值。 */
 export function normalizeLangCode(value: string) {
   const trimmed = value.trim();
   if (!trimmed) return "";
@@ -154,6 +155,7 @@ export function normalizeLangCode(value: string) {
   if (lowered === "zh-tw" || lowered === "zh-hant") return "zh_tw";
   if (lowered === "iw") return "he";
   if (lowered === "jw") return "jv";
+  if (lowered === "mni-mtei") return "mni-Mtei";
   return trimmed.replace(/_/g, "-");
 }
 

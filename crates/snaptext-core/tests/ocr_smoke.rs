@@ -39,21 +39,30 @@ async fn pp_ocrv6_fixture_smoke_test_outputs_text() {
     );
 }
 
+/// 各平台优先渲染常规屏幕字体，无字体的测试环境使用平滑后的点阵字形。
 fn render_smoke_fixture() -> DynamicImage {
     let mut image = RgbImage::from_pixel(640, 180, Rgb([255, 255, 255]));
     if let Some(font) = load_smoke_font() {
         draw_font_text(&mut image, &font, 44.0, 94.0, 84.0, SMOKE_TEXT);
     } else {
-        draw_bitmap_text(&mut image, 48, 54, 10, SMOKE_TEXT);
+        // 放大 5×7 字形会产生明显的阶梯边缘。只平滑合成样图，模拟屏幕字体的抗锯齿。
+        const CELL_SIZE: u32 = 10;
+        draw_bitmap_text(&mut image, 48, 54, CELL_SIZE, SMOKE_TEXT);
+        image = image::imageops::blur(&image, CELL_SIZE as f32 * 0.3);
     }
     DynamicImage::ImageRgb8(image)
 }
 
+/// 按本机的常见字体路径寻找可用字形，不要求测试环境安装指定字体。
 fn load_smoke_font() -> Option<FontArc> {
     [
         "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
         "/System/Library/Fonts/Supplemental/Arial.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+        #[cfg(target_os = "windows")]
+        "C:/Windows/Fonts/arialbd.ttf",
     ]
     .iter()
     .filter_map(|path| std::fs::read(Path::new(path)).ok())

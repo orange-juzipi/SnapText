@@ -1,22 +1,19 @@
 import * as Popover from "@radix-ui/react-popover";
-import { useEffect, useRef, useState } from "react";
-import type * as React from "react";
-import { useNavigate } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
+import { HistoryIconButton, RecordRow } from "@/components/record-row";
+import { useFavoriteStates } from "@/lib/library";
 import {
   CalendarDays,
   ChevronLeft,
   ChevronRight,
   ChevronDown,
-  Copy,
   Download,
   Ellipsis,
-  FileText,
   RefreshCw,
-  Search,
   Trash2,
   X,
 } from "lucide-react";
-import { historyItemMeta, sourceLabel, targetLangLabel } from "@/lib/format";
+import { historyItemMeta } from "@/lib/format";
 import { formatCalendarDate, historyPresetDates, type HistoryPeriod } from "@/lib/history-dates";
 import { labelsForLanguage } from "@/lib/labels";
 import {
@@ -25,30 +22,25 @@ import {
   useDeleteHistoryMutation,
   useSearchHistoryQuery,
 } from "@/lib/queries";
-import { copyText } from "@/lib/tauri";
 import { useWorkspaceState } from "@/app/workspace-state";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { ListSearch, PagedList, SourceFilter, usePageFilters } from "@/components/paged-list";
+import { exportHistory, searchHistory } from "@/lib/api";
+import { errorMessage } from "@/lib/errors";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Select } from "@/components/ui/select";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { HistoryRecord } from "@/lib/types";
 
-const HISTORY_LIMIT = 50;
-const HISTORY_SOURCES = ["", "text", "screenshot", "selection", "image"] as const;
-
-/** Displays local history with explicit loading, filter, and failure states. */
+/** 独立筛选条件由主窗口保留，导出直接按点击时的条件读取最新全部结果。 */
 export function HistoryPage() {
   const configQuery = useConfigQuery();
   const labels = labelsForLanguage(configQuery.data?.ui.language);
   const workspace = useWorkspaceState();
-  const navigate = useNavigate();
-  const [queryText, setQueryText] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [sourceFilter, setSourceFilter] = useState("");
-  const [period, setPeriod] = useState<HistoryPeriod>("today");
-  const [customDates, setCustomDates] = useState(() => historyPresetDates("today"));
+  const { filters, filter, keyword, waiting, setPage } = usePageFilters("history", {
+    source: "", period: "today" as HistoryPeriod, dates: historyPresetDates("today"),
+  });
+  const { query: queryText, source: sourceFilter, period, dates: customDates, page } = filters;
+  const [exporting, setExporting] = useState(false);
   const { from: fromDate, to: toDate } = period === "custom" ? customDates : historyPresetDates(period);
   const fromDateEpoch = dateInputToEpoch(fromDate, false);
   const toDateEpoch = dateInputToEpoch(toDate, true);
@@ -63,49 +55,23 @@ export function HistoryPage() {
       ? labels.invalidDateRange
       : "";
   const historyQuery = useSearchHistoryQuery(
-    debouncedQuery,
+    keyword,
     sourceFilter,
     fromDateEpoch,
     toDateEpoch,
-    HISTORY_LIMIT,
-    !dateFilterError,
+    page,
+    !dateFilterError && !waiting,
   );
   const clearMutation = useClearHistoryMutation();
   const deleteMutation = useDeleteHistoryMutation();
-  const items = historyQuery.data ?? [];
+  const items = historyQuery.data?.items ?? [];
+  const favorites = useFavoriteStates(items);
   const isFiltered = Boolean(queryText.trim() || sourceFilter || fromDate || toDate);
   const todayOnly = period === "today" && !sourceFilter && !queryText.trim();
   const isClearDisabled = clearMutation.isPending || (!isFiltered && items.length === 0);
-  const countLabel = (items.length === HISTORY_LIMIT ? labels.historyLimit : labels.historyCount)
-    .replace("{count}", String(items.length));
-
   /** 清除所有条件，避免空状态跳转后仍被来源或关键词限制。 */
   function showAllHistory() {
-    setPeriod("all");
-    setSourceFilter("");
-    setQueryText("");
-    setDebouncedQuery("");
-  }
-
-  useEffect(() => {
-    // A short debounce keeps typing in the search box from issuing one native call per key.
-    const timeout = window.setTimeout(() => setDebouncedQuery(queryText.trim()), 220);
-    return () => window.clearTimeout(timeout);
-  }, [queryText]);
-
-  /** Copies one history field or both fields and reports the result in the workspace toast. */
-  async function handleCopy(text: string) {
-    if (!text.trim()) {
-      workspace.showError(labels.noHistoryToCopy);
-      return;
-    }
-    try {
-      await copyText(text);
-      workspace.setStatus(labels.historyCopied);
-      workspace.showToast(labels.historyCopied, undefined, "success");
-    } catch (error) {
-      workspace.showError(error instanceof Error ? error.message : String(error));
-    }
+    filter({ period: "all", source: "", query: "" });
   }
 
   /** Deletes exactly one record and leaves the remaining filtered list intact. */
@@ -130,19 +96,29 @@ export function HistoryPage() {
     }
   }
 
-  /** Exports the currently visible filtered records as Markdown or JSON. */
-  function handleExport(format: "markdown" | "json") {
-    if (items.length === 0) {
-      workspace.showError(labels.exportHistoryEmpty);
-      return;
+  /** 绕过搜索防抖和当前页缓存，使用点击时的最新条件读取全部匹配历史。 */
+  async function handleExport(format: "markdown" | "json") {
+    if (dateFilterError || exporting) return;
+    setExporting(true);
+    try {
+      const records = await searchHistory(
+        queryText.trim() || undefined, sourceFilter || undefined, fromDateEpoch, toDateEpoch, 500,
+      );
+      if (!records.length) {
+        workspace.showError(labels.exportHistoryEmpty);
+        return;
+      }
+      const content = format === "markdown"
+        ? formatHistoryMarkdown(records, labels)
+        : JSON.stringify(records, null, 2);
+      const path = await exportHistory(content, format);
+      workspace.setStatus(labels.historyExported);
+      workspace.showToast(labels.historyExported, path, "success");
+    } catch (error) {
+      workspace.showError(errorMessage(error));
+    } finally {
+      setExporting(false);
     }
-    const extension = format === "markdown" ? "md" : "json";
-    const content = format === "markdown"
-      ? formatHistoryMarkdown(items, labels)
-      : JSON.stringify(items, null, 2);
-    downloadTextFile(`snaptext-history-${new Date().toISOString().slice(0, 10)}.${extension}`, content, format);
-    workspace.setStatus(labels.historyExported);
-    workspace.showToast(labels.historyExported, undefined, "success");
   }
 
   return (
@@ -150,32 +126,10 @@ export function HistoryPage() {
       <div className="history-filter-stack">
         <h1 className="sr-only">{labels.history}</h1>
         <div className="history-toolbar" role="search">
-          <label className="history-search">
-            <Search size={15} aria-hidden="true" />
-            <Input
-              aria-label={labels.searchHistory}
-              placeholder={labels.searchHistory}
-              value={queryText}
-              onChange={(event) => setQueryText(event.target.value)}
-            />
-            <span className="history-count" aria-live="polite">
-              {historyQuery.isFetching ? <RefreshCw size={13} className="history-refresh-spinning" aria-label={labels.historyLoading} /> : !dateFilterError && countLabel}
-            </span>
-          </label>
-          <Select
-            aria-label={labels.sourceType}
-            className="history-source-select"
-            value={sourceFilter}
-            onChange={(event) => setSourceFilter(event.target.value)}
-          >
-            {HISTORY_SOURCES.map((source) => (
-              <option key={source || "all"} value={source}>
-                {source ? sourceLabel(source, labels) : labels.allSources}
-              </option>
-            ))}
-          </Select>
+          <ListSearch label={labels.searchHistory} value={queryText} onChange={(query) => filter({ query })} />
+          <SourceFilter labels={labels} value={sourceFilter} onChange={(source) => filter({ source })} />
           <Select aria-label={labels.historyDateRange} className="history-period" value={period}
-            onChange={(event) => setPeriod(event.target.value as HistoryPeriod)}>
+            onChange={(event) => filter({ period: event.target.value as HistoryPeriod })}>
             <option value="today">{labels.calendarToday}</option>
             <option value="week">{labels.historyLastWeek}</option>
             <option value="all">{labels.historyAllDates}</option>
@@ -183,7 +137,7 @@ export function HistoryPage() {
           </Select>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button disabled={items.length === 0 || Boolean(dateFilterError) || queryText.trim() !== debouncedQuery}>
+              <Button disabled={exporting || Boolean(dateFilterError)}>
                 <Download size={15} />{labels.exportHistory}<ChevronDown size={13} />
               </Button>
             </DropdownMenuTrigger>
@@ -216,7 +170,7 @@ export function HistoryPage() {
               labels={labels}
               uiLanguage={configQuery.data?.ui.language}
               value={fromDate}
-              onChange={(from) => setCustomDates({ ...customDates, from })}
+              onChange={(from) => filter({ dates: { ...customDates, from } })}
             />
           </div>
           <span>{labels.historyToDate}</span>
@@ -227,10 +181,10 @@ export function HistoryPage() {
               labels={labels}
               uiLanguage={configQuery.data?.ui.language}
               value={toDate}
-              onChange={(to) => setCustomDates({ ...customDates, to })}
+              onChange={(to) => filter({ dates: { ...customDates, to } })}
             />
           </div>
-          <HistoryIconButton label={labels.clearDateFilters} variant="ghost" onClick={() => setPeriod("all")}>
+          <HistoryIconButton label={labels.clearDateFilters} variant="ghost" onClick={() => filter({ period: "all" })}>
             <X size={15} />
           </HistoryIconButton>
         </div>}
@@ -242,128 +196,21 @@ export function HistoryPage() {
         ) : null}
       </div>
 
-      {historyQuery.isError ? (
-        <div className="history-empty-state" role="alert">
-          <FileText className="mx-auto mb-3 text-destructive" size={28} />
-          <strong className="text-sm">{labels.operationFailed}</strong>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {historyQuery.error instanceof Error ? historyQuery.error.message : String(historyQuery.error)}
-          </p>
-        </div>
-      ) : historyQuery.isPending && historyQuery.isFetching ? (
-        <div className="history-empty-state" role="status" aria-live="polite">
-          <RefreshCw className="mx-auto mb-3 history-refresh-spinning text-muted-foreground" size={28} />
-          <strong className="text-sm">{labels.historyLoading}</strong>
-        </div>
-      ) : !dateFilterError && items.length === 0 ? (
-        <div className="history-empty-state">
-          <FileText className="mx-auto mb-3 text-muted-foreground" size={28} />
-          <strong className="text-sm">{todayOnly ? labels.historyTodayEmpty : isFiltered ? labels.historySearchEmpty : labels.noHistoryTitle}</strong>
-          {isFiltered && <Button variant="ghost" size="sm" onClick={showAllHistory}>{labels.viewAll}</Button>}
-          {!isFiltered && <p className="mt-1 text-sm text-muted-foreground">{labels.noHistoryDescription}</p>}
-        </div>
-      ) : items.length > 0 ? (
-        <ol className="history-record-list">
-          {items.map((item) => (
-            <HistoryRow
-              key={item.id}
-              item={item}
-              language={configQuery.data?.ui.language}
-              deleting={deleteMutation.isPending}
-              onCopy={handleCopy}
-              onDelete={() => void handleDelete(item)}
-              onOpen={() => {
-                workspace.setResultFromHistory(item);
-                workspace.setStatus(`${labels.historyItemOpened}: ${item.source_text}`);
-                void navigate({ to: "/" });
-              }}
-            />
+      {!dateFilterError && (
+        <PagedList labels={labels} result={historyQuery} page={page} setPage={setPage} waiting={waiting} empty={
+          <>
+            <strong className="text-sm">{todayOnly ? labels.historyTodayEmpty : isFiltered ? labels.historySearchEmpty : labels.noHistoryTitle}</strong>
+            {isFiltered && <Button variant="ghost" size="sm" onClick={showAllHistory}>{labels.viewAll}</Button>}
+            {!isFiltered && <p className="mt-1 text-sm text-muted-foreground">{labels.noHistoryDescription}</p>}
+          </>
+        }>
+          {items.map((item, index) => (
+            <RecordRow key={item.id} item={item} selected={favorites.data?.[index]} onRetryFavorite={favorites.retry}
+              deleting={deleteMutation.isPending} onDelete={() => void handleDelete(item)} />
           ))}
-        </ol>
-      ) : null}
+        </PagedList>
+      )}
     </section>
-  );
-}
-
-/** 每条记录独立展开，预览省略的内容不影响复制、打开或导出。 */
-function HistoryRow({ item, language, deleting, onCopy, onDelete, onOpen }: {
-  /** 查询返回的完整记录。 */
-  item: HistoryRecord;
-  /** 时间和操作文案所用的界面语言。 */
-  language?: string;
-  /** 删除请求未完成时阻止重复提交。 */
-  deleting: boolean;
-  /** 复制选中的完整文本。 */
-  onCopy: (text: string) => void;
-  /** 仅删除这一条记录。 */
-  onDelete: () => void;
-  /** 在工作台中恢复这条记录。 */
-  onOpen: () => void;
-}) {
-  const labels = labelsForLanguage(language);
-  const columnsRef = useRef<HTMLDivElement>(null);
-  const [expanded, setExpanded] = useState(false);
-  const [truncated, setTruncated] = useState(false);
-  const timestamp = formatHistoryDate(item.created_at, language) || labels.invalidHistoryDate;
-
-  /** 根据两栏在实际宽度下的换行判断溢出，中英文混排也不按字数猜测。 */
-  useEffect(() => {
-    if (expanded || !columnsRef.current) return;
-    const paragraphs = Array.from(columnsRef.current.querySelectorAll("p"));
-    const observer = new ResizeObserver(() => {
-      setTruncated(paragraphs.some((text) => text.scrollHeight > text.clientHeight + 1));
-    });
-    paragraphs.forEach((text) => observer.observe(text));
-    return () => observer.disconnect();
-  }, [expanded, item.source_text, item.translated_text]);
-
-  return (
-    <li className="history-record">
-      <div className="history-record-header">
-        <div className="history-record-meta">
-          <Badge variant="primary">{sourceLabel(item.source, labels)}{item.target_lang && ` · ${targetLangLabel(item.target_lang, labels, language)}`}</Badge>
-          <time dateTime={safeIsoDate(item.created_at)}>{timestamp}</time>
-        </div>
-        <div className="history-record-actions">
-          {(truncated || expanded) && (
-            <Button variant="ghost" size="sm" aria-expanded={expanded} aria-controls={`history-text-${item.id}`} onClick={() => setExpanded(!expanded)}>
-              {expanded ? labels.collapse : labels.expand}<ChevronDown size={13} />
-            </Button>
-          )}
-          <Button variant="quiet" size="sm" onClick={onOpen}>{labels.open}</Button>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button size="icon" variant="ghost" aria-label={`${labels.more} · ${timestamp}`} title={labels.more}><Ellipsis size={16} /></Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={() => onCopy(`${item.source_text}\n\n${item.translated_text}`)}>
-                <FileText size={15} />{labels.copyBoth}
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem className="text-destructive" disabled={deleting} onSelect={onDelete}>
-                <Trash2 size={15} />{labels.deleteHistoryItem}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-      </div>
-      <div id={`history-text-${item.id}`} ref={columnsRef} className="history-record-columns" data-expanded={expanded}>
-        {([
-          [labels.sourceText, labels.copySource, item.source_text],
-          [labels.translationText, labels.copyTranslation, item.translated_text],
-        ] as const).map(([heading, action, text]) => (
-          <div className="history-record-column" key={heading}>
-            <div className="history-column-title">
-              {heading}
-              <HistoryIconButton label={action} disabled={!text.trim()} variant="ghost" onClick={() => onCopy(text)}>
-                <Copy size={13} />
-              </HistoryIconButton>
-            </div>
-            <p dir="auto">{text}</p>
-          </div>
-        ))}
-      </div>
-    </li>
   );
 }
 
@@ -550,50 +397,6 @@ function formatHistoryMarkdown(items: HistoryRecord[], labels: ReturnType<typeof
     .join("\n\n---\n\n");
 }
 
-/** Downloads plain text through the browser runtime used by the Tauri webview. */
-function downloadTextFile(
-  filename: string,
-  content: string,
-  format: "markdown" | "json",
-) {
-  const mimeType = format === "markdown" ? "text/markdown;charset=utf-8" : "application/json;charset=utf-8";
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.style.display = "none";
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 0);
-}
-
-/** Formats persisted epoch milliseconds in a stable, local-calendar format. */
-function formatHistoryDate(timestamp: number, language?: string) {
-  const date = new Date(timestamp);
-  if (Number.isNaN(date.getTime())) return "";
-  const parts = new Intl.DateTimeFormat(language === "en" ? "en-US" : "zh-CN", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-    hourCycle: "h23",
-  }).formatToParts(date);
-  const value = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  const calendarDate = `${value.year}-${value.month}-${value.day}`;
-  const clockTime = `${value.hour}:${value.minute}`;
-  return language === "en" ? `${calendarDate} ${clockTime}` : `${value.year}年${value.month}月${value.day}日 ${clockTime}`;
-}
-
-/** Returns an ISO timestamp for semantic time markup without throwing on legacy data. */
-function safeIsoDate(timestamp: number) {
-  const date = new Date(timestamp);
-  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
-}
-
 /** Holds a validated Gregorian calendar date without timezone information. */
 type CalendarDate = {
   /** Four-digit calendar year. */
@@ -677,45 +480,4 @@ function dateInputToEpoch(value: string, endOfDay: boolean) {
 /** Returns the number of days in a Gregorian calendar month. */
 function daysInMonth(year: number, month: number) {
   return new Date(Date.UTC(year, month, 0)).getUTCDate();
-}
-
-/** Wraps compact history actions with an accessible label and hover tooltip. */
-function HistoryIconButton({
-  children,
-  disabled,
-  label,
-  onClick,
-  variant = "secondary",
-}: {
-  /** 表示历史操作的图标。 */
-  children: React.ReactNode;
-  /** 数据无效或操作进行中时禁用。 */
-  disabled?: boolean;
-  /** 辅助名称与悬停提示。 */
-  label: string;
-  /** 执行当前记录的操作。 */
-  onClick: () => void;
-  /** 复用按钮组件提供的视觉层级。 */
-  variant?: React.ComponentProps<typeof Button>["variant"];
-}) {
-  const button = (
-    <Button
-      aria-label={label}
-      disabled={disabled}
-      size="icon"
-      type="button"
-      variant={variant}
-      onClick={onClick}
-    >
-      {children}
-    </Button>
-  );
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        {disabled ? <span className="inline-flex cursor-not-allowed">{button}</span> : button}
-      </TooltipTrigger>
-      <TooltipContent>{label}</TooltipContent>
-    </Tooltip>
-  );
 }

@@ -209,7 +209,7 @@ test("empty or failed dictation only resumes previously queued input", () => {
 test("dictation keeps OCR provenance and leaves failed partials for review", () => {
   const lines = [{ text: "scan", confidence: 0.8, bbox: { x: 1, y: 2, width: 30, height: 8 } }];
   const result = renderWorkspaceUpdates(
-    (state) => state.setOcrTextInput("scan", "image", lines, true),
+    (state) => state.setOcrTextInput("scan", "image", lines, "only"),
     (state) => {
       const draft = state.beginDictation();
       draft.update("more");
@@ -273,11 +273,11 @@ test("opening history restores the language pair without queueing another reques
   }
 });
 
-/** 切换语言保留仅识别模式，第一次校对会排队，清空原文再丢弃行坐标。 */
+/** 切换语言保留仅识别模式，校对时保留手动翻译模式，清空原文再丢弃行坐标。 */
 test("OCR review survives language changes and editing keeps line references", () => {
   const lines = [{ text: "scan", confidence: 0.5, bbox: { x: 1, y: 2, width: 30, height: 8 } }];
   const cleared = renderWorkspaceUpdates(
-    (state) => state.setOcrTextInput("scan", "image", lines, true),
+    (state) => state.setOcrTextInput("scan", "image", lines, "only"),
     (state) => state.setTargetLang("fr"),
     (state) => {
       expect(state.snapshot.requiresReview).toBe(true);
@@ -285,7 +285,8 @@ test("OCR review survives language changes and editing keeps line references", (
     },
     (state) => {
       expect(state.snapshot.requiresReview).toBe(false);
-      expect(state.autoTranslationId).not.toBeNull();
+      expect(state.autoTranslationId).toBeNull();
+      expect(state.translationMode).toBe("only");
       expect(state.snapshot.textLines).toEqual(lines);
       expect(state.snapshot.sourceText).toBe("scan");
       state.setTextInput("");
@@ -293,4 +294,83 @@ test("OCR review survives language changes and editing keeps line references", (
   );
   expect(cleared.snapshot.textLines).toEqual([]);
   expect(cleared.autoTranslationId).toBeNull();
+});
+
+/** 听写、主动请求自动翻译、截图失败以及取消翻译都应保留仅识别状态。 */
+test("OCR only stays manual until a successful translation or replacement", () => {
+  const sent = renderWorkspaceUpdates(
+    (state) => state.setOcrTextInput("scan", "screenshot", [], "only", true),
+    (state) => {
+      expect(state.immediateTranslationId).toBeNull();
+      state.beginDictation().finish("added");
+    },
+    (state) => {
+      expect(state.textInput).toContain("added");
+      state.requestAutoTranslation();
+      state.setSourceLang("fr");
+    },
+    (state) => {
+      expect(state.autoTranslationId).toBeNull();
+      state.beginOcr();
+    },
+    (state) => state.cancelTranslation(),
+    (state) => {
+      expect(state.translationMode).toBe("only");
+      state.beginTranslation();
+    },
+    (state) => state.cancelTranslation(),
+    (state) => {
+      expect(state.translationMode).toBe("only");
+      state.setTranslationResultOnly({
+        source: "screenshot", source_text: state.textInput, translated_text: "结果", target_lang: "zh",
+      });
+    },
+    (state) => state.setTextInput("after translation"),
+  );
+  expect(sent.translationMode).toBe("follow");
+  expect(sent.autoTranslationId).not.toBeNull();
+});
+
+/** 旧图片任务、识别后的立即翻译和校对防抖只允许最后一个任务写入。 */
+test("replacing OCR invalidates older tasks and queued translation", () => {
+  const ids: number[] = [];
+  const active = renderWorkspaceUpdates(
+    (state) => ids.push(state.beginOcr()),
+    (state) => ids.push(state.beginOcr()),
+    (state) => ids.push(state.beginOcr()),
+    (state) => {
+      expect(ids.map(state.isTranslationCurrent)).toEqual([false, false, true]);
+      state.setOcrTextInput("third", "image", [], "translate", true);
+    },
+    (state) => {
+      expect(state.autoTranslationId).toBeNull();
+      ids.push(state.immediateTranslationId!);
+      state.setTextInput("third edited");
+    },
+  );
+  expect(ids.some(active.isTranslationCurrent)).toBeFalse();
+  expect(active.immediateTranslationId).toBeNull();
+  expect(active.autoTranslationId).not.toBeNull();
+});
+
+/** 纯原文收藏只恢复可校对的文字，打开、输入和切换语言均不主动发起请求。 */
+test("opening an original favorite returns to manual translation without stale output", () => {
+  const restored = renderWorkspaceUpdates(
+    (state) => state.setResultFromHistory({
+      id: 5, created_at: 1, source: "image", source_text: "old", translated_text: "旧", target_lang: "zh_cn",
+    }),
+    (state) => state.setResultFromHistory({
+      id: 6, created_at: 2, source: "screenshot", source_text: "  new\n\n", translated_text: "", target_lang: "",
+    }),
+    (state) => {
+      expect(state.snapshot.result).toBe("");
+      expect(state.textInput).toBe("  new\n\n");
+      state.setTextInput("  new\n\nedited");
+    },
+    (state) => state.setTargetLang("ja"),
+  );
+  expect(restored.snapshot.sourceKind).toBe("screenshot");
+  expect(restored.translationMode).toBe("only");
+  expect(restored.autoTranslationId).toBeNull();
+  expect(restored.immediateTranslationId).toBeNull();
 });

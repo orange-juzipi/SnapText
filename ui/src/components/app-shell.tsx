@@ -1,20 +1,16 @@
 import * as Popover from "@radix-ui/react-popover";
 import { Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
-import { ChevronRight, History, Keyboard, PanelsTopLeft, ScanText, Settings2 } from "lucide-react";
+import { BookOpen, ChevronRight, History, Keyboard, PanelsTopLeft, ScanText, Settings2, Star } from "lucide-react";
 import { useCallback, useEffect, useRef } from "react";
-import { useConfigQuery, useConfirmTranslation, useUpdateConfigMutation } from "@/lib/queries";
+import { useConfigQuery, useUpdateConfigMutation } from "@/lib/queries";
 import { labelsForLanguage } from "@/lib/labels";
-import {
-  AUTO_SOURCE_LANG,
-  AUTO_TARGET_LANG,
-  resolveSourceLang,
-  resolveTargetLang,
-} from "@/lib/language";
+import { AUTO_TARGET_LANG } from "@/lib/language";
 import { errorMessage } from "@/lib/errors";
 import { formatShortcutForPlatform } from "@/lib/shortcut";
 import { visibleProvider } from "@/lib/translation-provider";
-import { translateText } from "@/lib/api";
-import { runTranslationTask } from "@/lib/translation-task";
+import { shouldTranslateOcr } from "@/lib/translation-task";
+import { VocabularyEditorProvider } from "@/components/vocabulary-editor";
+import { HistoryWriter } from "@/app/history-writer";
 import { isCurrentOcrSession, type OcrSession } from "@/lib/ocr-session";
 import { TabsLink, TabsNav } from "@/components/ui/tabs";
 import { Toast, ToastClose, ToastDescription, ToastTitle, ToastViewport } from "@/components/ui/toast";
@@ -23,6 +19,7 @@ import { events } from "@/lib/api";
 import { desktopPlatform, tauriListen } from "@/lib/tauri";
 import type {
   HistoryRecord,
+  OcrMode,
   OverlayOcrPayload,
   OverlayOcrStatusPayload,
   SelectionFailurePayload,
@@ -38,24 +35,12 @@ export function AppShell() {
   const updateConfig = useUpdateConfigMutation();
   const labels = labelsForLanguage(configQuery.data?.ui.language);
   const workspace = useWorkspaceState();
-  const confirmTranslation = useConfirmTranslation(workspace.showError);
   const pendingOcrRef = useRef<OcrSession | null>(null);
-  const liveContextRef = useRef({ pathname, labels, sourceLang: workspace.sourceLang, targetLang: workspace.targetLang });
-  liveContextRef.current = { pathname, labels, sourceLang: workspace.sourceLang, targetLang: workspace.targetLang };
+  const liveContextRef = useRef({ pathname, labels, auto: configQuery.data?.ui.auto_translate });
+  liveContextRef.current = { pathname, labels, auto: configQuery.data?.ui.auto_translate };
   const {
-    setOcrTextInput,
-    setPinned,
-    setResultSnapshot,
-    setResultFromTranslation,
-    setOcrLoading,
-    setStatus,
-    setTranslating,
-    beginTranslation,
-    requestAutoTranslation,
-    isTranslationCurrent,
-    finishTranslation,
-    cancelTranslation,
-    showError,
+    setOcrTextInput, setPinned, setResultSnapshot, setStatus, setOcrFailure,
+    beginOcr, requestAutoTranslation, isTranslationCurrent, cancelTranslation, showError,
   } = workspace;
 
   // 开关可在设置页和工作台更改，返回工作台时仅处理新开启的自动翻译。
@@ -124,7 +109,7 @@ export function AppShell() {
     register(tauriListen<TranslationResult>(events.resultTranslation, (event) => {
       // A native image/overlay result supersedes any direct selection request still in flight.
       if (disposed) return;
-      setResultFromTranslation(event.payload);
+      setResultSnapshot(event.payload);
       setStatus(liveContextRef.current.labels.regionTranslated);
     }));
     register(tauriListen<HistoryRecord>(events.resultSelection, (event) => {
@@ -138,90 +123,45 @@ export function AppShell() {
       const sourceText = event.payload.text;
       if (disposed) return;
       ensureWorkspaceRoute();
-      setOcrLoading(false);
-      setOcrTextInput(sourceText, "selection");
+      setOcrTextInput(sourceText, "selection", [], "translate", true);
       setStatus(liveContextRef.current.labels.selectionTextExtracted);
-      const { sourceLang, targetLang } = liveContextRef.current;
-      const runId = beginTranslation();
-      const requestId = crypto.randomUUID();
-      void runTranslationTask({
-        id: runId,
-        isCurrent: (id) => !disposed && isTranslationCurrent(id),
-        run: () => translateText(sourceText, resolveTargetLang(sourceText, targetLang), resolveSourceLang(sourceText, sourceLang) ?? AUTO_SOURCE_LANG, {
-          source: "selection",
-          requestId,
-        }),
-        apply: (record) => {
-          setResultSnapshot(record);
-          confirmTranslation(record, requestId);
-          setStatus(liveContextRef.current.labels.textTranslated);
-        },
-        fail: (error) => showError(errorMessage(error)),
-        finish: () => finishTranslation(runId),
-      });
     }));
     register(tauriListen<SelectionFailurePayload>(events.resultSelectionFailed, (event) => {
       if (disposed) return;
       cancelTranslation();
       ensureWorkspaceRoute();
-      setTranslating(false);
-      setOcrLoading(false);
       showError(errorMessage(event.payload.message));
     }));
     register(tauriListen<OverlayOcrStatusPayload>(events.overlayOcrStarted, (event) => {
       if (disposed) return;
-      const runId = beginTranslation();
-      pendingOcrRef.current = { sessionId: event.payload.session_id, runId };
+      const runId = beginOcr();
+      pendingOcrRef.current = {
+        sessionId: event.payload.session_id, runId,
+        autoAtStart: liveContextRef.current.auto === true,
+        mode: event.payload.mode_override,
+      };
       ensureWorkspaceRoute();
-      setOcrLoading(true);
-      setTranslating(false);
       setStatus(liveContextRef.current.labels.ocrSelectedRegion);
     }));
     register(tauriListen<OverlayOcrStatusPayload>(events.overlayOcrFailed, (event) => {
-      if (disposed || !isCurrentOcrSession(pendingOcrRef.current, event.payload.session_id, isTranslationCurrent)) return;
+      const pending = pendingOcrRef.current;
+      if (disposed || !pending || !isCurrentOcrSession(pending, event.payload.session_id, isTranslationCurrent)) return;
       pendingOcrRef.current = null;
       cancelTranslation();
-      setOcrLoading(false);
-      setTranslating(false);
-      // OCR 期间选区窗口已隐藏，错误必须由用户仍能看见的主窗口展示。
-      if (event.payload?.message) showError(errorMessage(event.payload.message));
+      if (event.payload.message) {
+        setOcrFailure({ source: "screenshot", message: errorMessage(event.payload.message), mode: screenshotMode(pending.mode) });
+      }
     }));
     register(tauriListen<OverlayOcrPayload>(events.overlayOcr, (event) => {
-      if (disposed || !isCurrentOcrSession(pendingOcrRef.current, event.payload.session_id, isTranslationCurrent)) return;
+      const pending = pendingOcrRef.current;
+      if (disposed || !pending || !isCurrentOcrSession(pending, event.payload.session_id, isTranslationCurrent)) return;
       pendingOcrRef.current = null;
-      const sourceText = event.payload.result.source_text;
-      setOcrLoading(false);
-      setOcrTextInput(
-        sourceText,
-        "screenshot",
-        event.payload.result.text_lines,
-        event.payload.translate_after_ocr === false,
-      );
+      const { result, translate_after_ocr, mode_override } = event.payload;
+      // 旧版本只传最终结果，新版还传递本次是否明确指定模式。
+      const mode = screenshotMode(mode_override === undefined ? translate_after_ocr : mode_override);
+      const translate = translate_after_ocr && shouldTranslateOcr(mode, pending.autoAtStart === true, liveContextRef.current.auto === true);
+      setOcrTextInput(result.source_text, "screenshot", result.text_lines, mode, translate);
       setStatus(liveContextRef.current.labels.ocrTextExtracted);
-      // Overlay mode can intentionally stop after OCR so the user can correct text first.
-      if (event.payload.translate_after_ocr === false) {
-        setTranslating(false);
-        return;
-      }
-      const { sourceLang, targetLang } = liveContextRef.current;
-      const runId = beginTranslation();
-      const requestId = crypto.randomUUID();
-      void runTranslationTask({
-        id: runId,
-        isCurrent: (id) => !disposed && isTranslationCurrent(id),
-        run: () => translateText(sourceText, resolveTargetLang(sourceText, targetLang), resolveSourceLang(sourceText, sourceLang) ?? AUTO_SOURCE_LANG, {
-          source: "screenshot",
-          textLines: event.payload.result.text_lines,
-          requestId,
-        }),
-        apply: (record) => {
-          setResultSnapshot(record);
-          confirmTranslation(record, requestId);
-          setStatus(liveContextRef.current.labels.regionTranslated);
-        },
-        fail: (error) => showError(errorMessage(error)),
-        finish: () => finishTranslation(runId),
-      });
     }));
     register(tauriListen<boolean>(events.resultWindowState, (event) => {
       if (disposed) return;
@@ -234,20 +174,8 @@ export function AppShell() {
       unlisteners.forEach((unlisten) => unlisten());
     };
   }, [
-    beginTranslation,
-    isTranslationCurrent,
-    finishTranslation,
-    cancelTranslation,
-    ensureWorkspaceRoute,
-    confirmTranslation,
-    setPinned,
-    setOcrTextInput,
-    setOcrLoading,
-    setResultSnapshot,
-    setResultFromTranslation,
-    setStatus,
-    setTranslating,
-    showError,
+    beginOcr, isTranslationCurrent, cancelTranslation, ensureWorkspaceRoute, setPinned,
+    setOcrTextInput, setOcrFailure, setResultSnapshot, setStatus, showError,
   ]);
 
   return (
@@ -263,6 +191,12 @@ export function AppShell() {
           </TabsLink>
           <TabsLink to="/history" label={labels.history}>
             <History size={18} aria-hidden="true" />
+          </TabsLink>
+          <TabsLink to="/favorites" label={labels.favorites}>
+            <Star size={18} aria-hidden="true" />
+          </TabsLink>
+          <TabsLink to="/vocabulary" label={labels.vocabulary}>
+            <BookOpen size={18} aria-hidden="true" />
           </TabsLink>
           <div className="rail-bottom">
             {configQuery.data && (
@@ -295,12 +229,14 @@ export function AppShell() {
         </TabsNav>
       </aside>
       <main className="desktop-content">
-        <Outlet />
+        <HistoryWriter>
+          <VocabularyEditorProvider><Outlet /></VocabularyEditorProvider>
+        </HistoryWriter>
       </main>
       <ToastViewport>
         {workspace.toasts.map((toast) => (
           <Toast key={toast.id} className="relative pr-10" variant={toast.variant}>
-            <ToastTitle>{toast.title}</ToastTitle>
+            <ToastTitle>{toast.title || labels.operationFailed}</ToastTitle>
             {toast.description ? <ToastDescription>{toast.description}</ToastDescription> : null}
             <ToastClose onClick={() => workspace.dismissToast(toast.id)} />
           </Toast>
@@ -308,6 +244,12 @@ export function AppShell() {
       </ToastViewport>
     </div>
   );
+}
+
+/** 将截图会话中的可选布尔值映射到工作台模式。 */
+function screenshotMode(value?: boolean | null): OcrMode {
+  if (value == null) return "follow";
+  return value ? "translate" : "only";
 }
 
 const MAC_KEY_SYMBOLS: Record<string, string> = {

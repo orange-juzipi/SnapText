@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
-import type { DictionaryEntry, HistoryRecord, TextLine, TranslationRequest, WorkspaceSnapshot } from "@/lib/types";
+import type { HistoryRecord, OcrMode, PinnedResultPayload, TextLine, TranslationRequest, WorkspaceSnapshot } from "@/lib/types";
 import {
   AUTO_SOURCE_LANG,
   AUTO_TARGET_LANG,
@@ -29,7 +29,27 @@ export type DictationDraft = {
   finish: (transcript: string | null) => boolean;
 };
 
+/** 识别失败后保留重试入口与该次明确选择。 */
+type OcrFailure = {
+  /** 决定重新识别原图还是重新框选。 */
+  source: "image" | "screenshot";
+  /** 当前单次操作的模式。 */
+  mode: OcrMode;
+  /** 原生识别失败的具体原因。 */
+  message: string;
+};
+
 type WorkspaceState = {
+  /** 当前内容的翻译模式，独立于校对提示。 */
+  translationMode: OcrMode;
+  /** 原生划词或 OCR 成功后在工作台直接消费的请求代次。 */
+  immediateTranslationId: number | null;
+  /** 当前识别失败的重试信息。 */
+  ocrFailure: OcrFailure | null;
+  /** 保存同一次识别的失败反馈。 */
+  setOcrFailure: (failure: OcrFailure | null) => void;
+  /** 以识别阶段抢占工作区，期间保留上一份原文和翻译模式。 */
+  beginOcr: () => number;
   /** 当前原文、译文和 OCR 复核信息。 */
   snapshot: WorkspaceSnapshot;
   /** 输入框中正在编辑的原文。 */
@@ -62,14 +82,10 @@ type WorkspaceState = {
   setTextInput: (value: string) => void;
   /** 暂停原文的自动翻译，开始接收一次听写的中间结果。 */
   beginDictation: () => DictationDraft;
-  /** 更新 OCR 识别的加载状态。 */
-  setOcrLoading: (value: boolean) => void;
   /** 更新源语言，实际变化时使旧翻译失效。 */
   setSourceLang: (value: string) => void;
   /** 更新规范化后的目标语言，实际变化时使旧翻译失效。 */
   setTargetLang: (value: string) => void;
-  /** 直接更新翻译加载状态。 */
-  setTranslating: (value: boolean) => void;
   /** 开始新的翻译并使主页面和原生事件的先前请求失效。 */
   beginTranslation: () => number;
   /** 尚待自动翻译的输入代次，任务开始或取消后清空，跨页面保留。 */
@@ -81,58 +97,17 @@ type WorkspaceState = {
   /** 仅允许当前请求结束自己的加载状态。 */
   finishTranslation: (id: number) => void;
   /** 编辑或切换内容时使所有待处理翻译失效。 */
-  cancelTranslation: () => void;
+  cancelTranslation: () => number;
   /** 更新结果窗口固钉状态。 */
   setPinned: (value: boolean) => void;
   /** 写入新的 OCR 或划词原文并保留可选复核信息。 */
-  setOcrTextInput: (sourceText: string, source: string, textLines?: TextLine[], requiresReview?: boolean) => void;
+  setOcrTextInput: (sourceText: string, source: string, textLines?: TextLine[], mode?: OcrMode, translateNow?: boolean) => void;
   /** 从历史记录恢复完整结果。 */
   setResultFromHistory: (record: HistoryRecord) => void;
-  /** 从翻译返回值恢复完整结果。 */
-  setResultFromTranslation: (result: {
-    /** 识别或翻译内容的来源类型。 */
-    source: string;
-    /** 结果对应的完整原文。 */
-    source_text: string;
-    /** 返回的译文文本。 */
-    translated_text: string;
-    /** 该译文实际使用的目标语言。 */
-    target_lang: string;
-    /** 可选的词典释义和发音信息。 */
-    dictionary_entries?: DictionaryEntry[];
-    /** 可选的 OCR 行文字及坐标信息。 */
-    text_lines?: TextLine[];
-  }) => void;
   /** 仅替换右侧译文，保留输入框内容。 */
-  setTranslationResultOnly: (result: {
-    /** 识别或翻译内容的来源类型。 */
-    source: string;
-    /** 结果对应的完整原文。 */
-    source_text: string;
-    /** 返回的译文文本。 */
-    translated_text: string;
-    /** 该译文实际使用的目标语言。 */
-    target_lang: string;
-    /** 可选的词典释义和发音信息。 */
-    dictionary_entries?: DictionaryEntry[];
-    /** 可选的 OCR 行文字及坐标信息。 */
-    text_lines?: TextLine[];
-  }) => void;
+  setTranslationResultOnly: (result: PinnedResultPayload) => void;
   /** 整体替换当前原文、译文和元信息。 */
-  setResultSnapshot: (result: {
-    /** 识别或翻译内容的来源类型。 */
-    source: string;
-    /** 结果对应的完整原文。 */
-    source_text: string;
-    /** 返回的译文文本。 */
-    translated_text: string;
-    /** 该译文实际使用的目标语言。 */
-    target_lang: string;
-    /** 可选的词典释义和发音信息。 */
-    dictionary_entries?: DictionaryEntry[];
-    /** 可选的 OCR 行文字及坐标信息。 */
-    text_lines?: TextLine[];
-  }) => void;
+  setResultSnapshot: (result: PinnedResultPayload) => void;
   /** 交换两侧文字并更新结果语言。 */
   swapTextPanels: (next: {
     /** 交换后放入输入框的原文。 */
@@ -184,22 +159,35 @@ export function useWorkspaceController(): WorkspaceState {
   const [status, setStatus] = useState("就绪");
   const [toasts, setToasts] = useState<AppToast[]>([]);
   const translationEpochRef = useRef(0);
+  const [translationMode, setTranslationMode] = useState<OcrMode>("follow");
+  const [immediateTranslationId, setImmediateTranslationId] = useState<number | null>(null);
+  const [ocrFailure, setOcrFailure] = useState<OcrFailure | null>(null);
   const [autoTranslationId, setAutoTranslationId] = useState<number | null>(null);
   // 同步保存输入与语言，支持同一渲染周期内判断值是否实际变化。
   const currentInputRef = useRef({
     /** 当前输入框原文。 */
     text: textInput,
+    /** 在下一次渲染前同步拦截编辑、听写和开关引起的排队。 */
+    mode: translationMode,
     /** 当前源语言。 */
     sourceLang,
     /** 当前规范化目标语言。 */
     targetLang,
   });
-  currentInputRef.current = { text: textInput, sourceLang, targetLang };
+  currentInputRef.current = { text: textInput, mode: translationMode, sourceLang, targetLang };
+
+  /** 更换内容时同步更新模式，防止同一事件循环中的旧闭包重新排队。 */
+  const setMode = useCallback((mode: OcrMode) => {
+    currentInputRef.current.mode = mode;
+    setTranslationMode(mode);
+  }, []);
 
   /** 同步抢占请求所有权，避免旧请求在 React 下一次渲染前写入。 */
   const beginTranslation = useCallback(() => {
     const id = ++translationEpochRef.current;
     setAutoTranslationId(null);
+    setImmediateTranslationId(null);
+    setOcrFailure(null);
     setOcrLoading(false);
     setTranslating(true);
     return id;
@@ -207,7 +195,8 @@ export function useWorkspaceController(): WorkspaceState {
 
   /** 记录待翻译的输入，页面挂载本身不会使已取消的请求重新排队。 */
   const requestAutoTranslation = useCallback(() => {
-    if (currentInputRef.current.text.trim()) setAutoTranslationId(translationEpochRef.current);
+    const { mode, text } = currentInputRef.current;
+    if (mode !== "only" && text.trim()) setAutoTranslationId(translationEpochRef.current);
   }, []);
 
   /** 校验成功、失败和 finally 回调的请求代次。 */
@@ -225,9 +214,19 @@ export function useWorkspaceController(): WorkspaceState {
   const cancelTranslation = useCallback(() => {
     translationEpochRef.current += 1;
     setAutoTranslationId(null);
+    setImmediateTranslationId(null);
+    setOcrFailure(null);
     setOcrLoading(false);
     setTranslating(false);
+    return translationEpochRef.current;
   }, []);
+
+  /** OCR 和翻译共享过期检查，分别显示两栏的忙碌状态。 */
+  const beginOcr = useCallback(() => {
+    cancelTranslation();
+    setOcrLoading(true);
+    return translationEpochRef.current;
+  }, [cancelTranslation]);
 
   /** 按唯一标识移除指定提示。 */
   const dismissToast = useCallback((id: string) => {
@@ -246,8 +245,8 @@ export function useWorkspaceController(): WorkspaceState {
   }, [dismissToast]);
 
   /** 将错误详情放入失败提示，避免占用紧凑状态栏。 */
-  const showError = useCallback((message: string, title = "操作失败") => {
-    // Error details belong in toast, not the compact header status badge.
+  const showError = useCallback((message: string, title = "") => {
+    // 默认错误标题由主窗口按当前界面语言显示。
     showToast(title, message, "destructive");
   }, [showToast]);
 
@@ -295,9 +294,10 @@ export function useWorkspaceController(): WorkspaceState {
   const setTextInput = useCallback((value: string) => {
     if (value === currentInputRef.current.text) return;
     currentInputRef.current.text = value;
+    if (!value.trim()) setMode("follow");
     invalidateTranslation(value);
     setTextInputState(value);
-  }, [invalidateTranslation]);
+  }, [invalidateTranslation, setMode]);
 
   /** 一次听写只在停止后排队翻译。编辑、清空、切换语言和原生任务同步废弃旧草稿。 */
   const beginDictation = useCallback((): DictationDraft => {
@@ -333,122 +333,82 @@ export function useWorkspaceController(): WorkspaceState {
     };
   }, [autoTranslationId, cancelTranslation, clearEditedResult, isTranslationCurrent, requestAutoTranslation]);
 
-  /** 原子替换当前结果，并结束此前仍在等待的翻译。 */
-  const setResultSnapshot = useCallback(
-    (result: {
-      /** 识别或翻译内容的来源类型。 */
-      source: string;
-      /** 结果对应的完整原文。 */
-      source_text: string;
-      /** 返回的译文文本。 */
-      translated_text: string;
-      /** 该译文实际使用的目标语言。 */
-      target_lang: string;
-      /** 可选的词典释义和发音信息。 */
-      dictionary_entries?: DictionaryEntry[];
-      /** 可选的 OCR 行文字及坐标信息。 */
-      text_lines?: TextLine[];
-    }) => {
-      cancelTranslation();
-      setSnapshot({
+  /** 已确认的译文终止仅识别模式，并保留校对参考行供工作台继续查看。 */
+  const setTranslationResultOnly = useCallback((result: PinnedResultPayload) => {
+    cancelTranslation();
+    setMode("follow");
+    setSnapshot((current) => {
+      const keepReference = current.ocrOriginal !== undefined && current.sourceKind === result.source;
+      return {
         result: result.translated_text,
         sourceText: result.source_text,
         sourceKind: result.source,
         targetLang: result.target_lang,
         dictionaryEntries: result.dictionary_entries ?? [],
-        textLines: result.text_lines ?? [],
+        textLines: keepReference ? current.textLines : result.text_lines ?? [],
+        ocrOriginal: keepReference ? current.ocrOriginal : undefined,
         requiresReview: false,
-      });
-      currentInputRef.current.text = result.source_text;
-      setTextInputState(result.source_text);
-      setLastRequest({ source: result.source, source_text: result.source_text });
-    },
-    [cancelTranslation],
-  );
+      };
+    });
+    setLastRequest({ source: result.source, source_text: result.source_text });
+  }, [cancelTranslation, setMode]);
 
-  /** 新 OCR 或划词内容到达时抢占旧输入的请求。 */
+  /** 原子替换完整结果，直接打开已保存的译文不触发自动翻译。 */
+  const setResultSnapshot = useCallback((result: PinnedResultPayload) => {
+    cancelTranslation();
+    setMode("follow");
+    setSnapshot({
+      result: result.translated_text,
+      sourceText: result.source_text,
+      sourceKind: result.source,
+      targetLang: result.target_lang,
+      dictionaryEntries: result.dictionary_entries ?? [],
+      textLines: result.text_lines ?? [],
+      ocrOriginal: result.text_lines?.length ? result.source_text : undefined,
+      requiresReview: false,
+    });
+    currentInputRef.current.text = result.source_text;
+    setTextInputState(result.source_text);
+    setLastRequest({ source: result.source, source_text: result.source_text });
+  }, [cancelTranslation, setMode]);
+
+  /** 收到 OCR 或划词结果后先提交原文，再由工作台消费同一代次的翻译。 */
   const setOcrTextInput = useCallback((
     sourceText: string,
     source: string,
     textLines: TextLine[] = [],
-    requiresReview = false,
+    mode: OcrMode = "follow",
+    translateNow = false,
   ) => {
     cancelTranslation();
+    setMode(mode);
     currentInputRef.current.text = sourceText;
     setTextInputState(sourceText);
     setSnapshot({
-      result: "",
+      ...emptySnapshot,
       sourceText,
       sourceKind: source,
-      targetLang: "",
-      dictionaryEntries: [],
       textLines,
-      requiresReview,
+      ocrOriginal: textLines.length ? sourceText : undefined,
+      requiresReview: mode === "only" && (source === "image" || source === "screenshot"),
     });
     setLastRequest({ source, source_text: sourceText });
-  }, [cancelTranslation]);
+    if (translateNow && mode !== "only") setImmediateTranslationId(translationEpochRef.current);
+  }, [cancelTranslation, setMode]);
 
-  /** 打开历史时同步恢复下次重译的目标语言，未记录的源语言交给自动检测。 */
+  /** 历史或收藏恢复实际目标语言，纯原文收藏进入手动等待。 */
   const setResultFromHistory = useCallback((record: HistoryRecord) => {
     const target = normalizeTargetLang(record.target_lang?.trim() || AUTO_TARGET_LANG);
     currentInputRef.current.sourceLang = AUTO_SOURCE_LANG;
     currentInputRef.current.targetLang = target;
     setSourceLangState(AUTO_SOURCE_LANG);
     setTargetLangState(target);
+    if (!record.translated_text) {
+      setOcrTextInput(record.source_text, record.source, record.text_lines, "only");
+      return;
+    }
     setResultSnapshot({ ...record, target_lang: target });
-  }, [setResultSnapshot]);
-
-  /** 将翻译返回值交给统一结果替换流程。 */
-  const setResultFromTranslation = useCallback(
-    (result: {
-      /** 识别或翻译内容的来源类型。 */
-      source: string;
-      /** 结果对应的完整原文。 */
-      source_text: string;
-      /** 返回的译文文本。 */
-      translated_text: string;
-      /** 该译文实际使用的目标语言。 */
-      target_lang: string;
-      /** 可选的词典释义和发音信息。 */
-      dictionary_entries?: DictionaryEntry[];
-      /** 可选的 OCR 行文字及坐标信息。 */
-      text_lines?: TextLine[];
-    }) =>
-      setResultSnapshot(result),
-    [setResultSnapshot],
-  );
-
-  /** 写入已校验为当前请求的译文，保持输入框中的文字不变。 */
-  const setTranslationResultOnly = useCallback(
-    (result: {
-      /** 识别或翻译内容的来源类型。 */
-      source: string;
-      /** 结果对应的完整原文。 */
-      source_text: string;
-      /** 返回的译文文本。 */
-      translated_text: string;
-      /** 该译文实际使用的目标语言。 */
-      target_lang: string;
-      /** 可选的词典释义和发音信息。 */
-      dictionary_entries?: DictionaryEntry[];
-      /** 可选的 OCR 行文字及坐标信息。 */
-      text_lines?: TextLine[];
-    }) => {
-      cancelTranslation();
-      // 自动翻译结果可能晚于用户输入返回，只更新右侧译文，不能回写当前输入框。
-      setSnapshot({
-        result: result.translated_text,
-        sourceText: result.source_text,
-        sourceKind: result.source,
-        targetLang: result.target_lang,
-        dictionaryEntries: result.dictionary_entries ?? [],
-        textLines: result.text_lines ?? [],
-        requiresReview: false,
-      });
-      setLastRequest({ source: result.source, source_text: result.source_text });
-    },
-    [cancelTranslation],
-  );
+  }, [setOcrTextInput, setResultSnapshot]);
 
   /** 交换两侧文字并取消尚未返回的翻译。 */
   const swapTextPanels = useCallback(
@@ -461,6 +421,7 @@ export function useWorkspaceController(): WorkspaceState {
       targetLang: string;
     }) => {
       cancelTranslation();
+      setMode("follow");
       // Swap is a local panel operation; do not create a history request or retranslate immediately.
       currentInputRef.current.text = next.sourceText;
       setTextInputState(next.sourceText);
@@ -475,7 +436,7 @@ export function useWorkspaceController(): WorkspaceState {
       });
       setLastRequest(null);
     },
-    [cancelTranslation],
+    [cancelTranslation, setMode],
   );
 
   /** 清除结果时禁止先前请求再次填回内容。 */
@@ -490,20 +451,22 @@ export function useWorkspaceController(): WorkspaceState {
     cancelTranslation();
     // 首页清空只处理两侧文本内容，不改变目标语言、历史记录或固钉窗口状态。
     setSnapshot(emptySnapshot);
+    setMode("follow");
     currentInputRef.current.text = "";
     setTextInputState("");
     setLastRequest(null);
-  }, [cancelTranslation]);
+  }, [cancelTranslation, setMode]);
 
   /** 重置整个工作区，并使当前翻译失效。 */
   const clearResult = useCallback(() => {
     cancelTranslation();
     setSnapshot(emptySnapshot);
+    setMode("follow");
     currentInputRef.current.text = "";
     setTextInputState("");
     setLastRequest(null);
     setPinned(false);
-  }, [cancelTranslation]);
+  }, [cancelTranslation, setMode]);
 
   return useMemo<WorkspaceState>(
     () => ({
@@ -523,11 +486,14 @@ export function useWorkspaceController(): WorkspaceState {
       dismissToast,
       setTextInput,
       beginDictation,
-      setOcrLoading,
+      setOcrFailure,
       setSourceLang,
       setTargetLang,
-      setTranslating,
       beginTranslation,
+      beginOcr,
+      translationMode,
+      ocrFailure,
+      immediateTranslationId,
       autoTranslationId,
       requestAutoTranslation,
       isTranslationCurrent,
@@ -539,7 +505,6 @@ export function useWorkspaceController(): WorkspaceState {
       setTranslationResultOnly,
       swapTextPanels,
       setResultFromHistory,
-      setResultFromTranslation,
       clearTranslation,
       clearTextPanels,
       clearResult,
@@ -547,6 +512,10 @@ export function useWorkspaceController(): WorkspaceState {
     [
       beginDictation,
       beginTranslation,
+      beginOcr,
+      translationMode,
+      ocrFailure,
+      immediateTranslationId,
       autoTranslationId,
       requestAutoTranslation,
       isTranslationCurrent,
@@ -564,7 +533,6 @@ export function useWorkspaceController(): WorkspaceState {
       setOcrTextInput,
       setTextInput,
       setResultFromHistory,
-      setResultFromTranslation,
       setTranslationResultOnly,
       setResultSnapshot,
       swapTextPanels,

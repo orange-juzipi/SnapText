@@ -14,7 +14,6 @@ import {
   MoreHorizontal,
   Pin,
   RefreshCw,
-  ScanLine,
   Volume2,
   X,
 } from "lucide-react";
@@ -38,30 +37,34 @@ import {
   resolveSourceSpeechLang,
   resolveTargetLang,
 } from "@/lib/language";
+import { ocrLineSelectionRange } from "@/lib/ocr-session";
 import { errorMessage } from "@/lib/errors";
 import { boxFromPoints, cropSelectionStyle, selectionToRegion } from "@/lib/selection";
 import { isSpeechSupported, speakText, stopSpeech } from "@/lib/speech";
 import {
   useConfigQuery,
-  useConfirmTranslation,
   usePinResultMutation,
-  useTranslateImageMutation,
   useTranslateTextMutation,
   useUpdateConfigMutation,
 } from "@/lib/queries";
 import { copyText, desktopPlatform, tauriListen } from "@/lib/tauri";
 import type {
   ImagePreprocessOptions,
+  OcrMode,
   Region,
-  TextLine,
   VoiceInputPartialPayload,
 } from "@/lib/types";
-import { runTranslationTask, translationContext } from "@/lib/translation-task";
+import { useConfirmTranslation } from "@/app/history-writer";
+import { ocrOverride, runTranslationTask, scheduleImmediateTranslation, shouldTranslateOcr, translationContext } from "@/lib/translation-task";
 import { useWorkspaceState, type DictationDraft } from "@/app/workspace-state";
 import { ProviderDialog } from "@/components/provider-settings";
 import { mergeProviderConfig, sanitizeProviderConfig } from "@/lib/translation-provider";
+import { AddWordButton } from "@/components/vocabulary-editor";
+import { selectedLanguage, wordDraft } from "@/lib/vocabulary";
+import { FavoriteButton } from "@/components/library-actions";
+import { favoriteSnapshot, useFavoriteStates, workspaceResult } from "@/lib/library";
 import { DictionaryPanel } from "@/components/dictionary-panel";
-import { ImageAttachment, ImagePickerButton, type ImageInput } from "@/components/image-import";
+import { ImageAttachment, ImagePickerButton, OcrAction, type ImageInput } from "@/components/image-import";
 import { Switch } from "@/components/ui/switch";
 import { LanguageCombobox } from "@/components/language-combobox";
 import { Button } from "@/components/ui/button";
@@ -114,17 +117,16 @@ const DEFAULT_IMAGE_PREPROCESS: ImagePreprocessOptions = {
 const LOW_CONFIDENCE_THRESHOLD = 0.85;
 const AUTO_TRANSLATE_DEBOUNCE_MS = 500;
 
-/** Coordinates text, image, and speech interactions for the main translation workspace. */
+/** 工作台统一调度文字、图片、截图识别和语音输入。 */
 export function WorkspacePage() {
   const usesCloudOcr = desktopPlatform() !== "macos";
   const configQuery = useConfigQuery();
   const cloudFallback = !usesCloudOcr && configQuery.data?.ocr.cloud_fallback === true;
   const labels = labelsForLanguage(configQuery.data?.ui.language);
   const workspace = useWorkspaceState();
-  const confirmTranslation = useConfirmTranslation(workspace.showError);
+  const confirmTranslation = useConfirmTranslation();
 
   const translateTextMutation = useTranslateTextMutation();
-  const translateImageMutation = useTranslateImageMutation();
   const updateConfigMutation = useUpdateConfigMutation();
   const pinMutation = usePinResultMutation();
   const [speechPreparing, setSpeechPreparing] = useState(false);
@@ -143,7 +145,7 @@ export function WorkspacePage() {
         { width: 1, height: 1 },
       )
     : imageCrop && imageInput && cropSelectionStyle(imageCrop, imageInput);
-  const [imagePreprocess, setImagePreprocess] = useState<ImagePreprocessOptions>(DEFAULT_IMAGE_PREPROCESS);
+  const [imagePreprocess, updateImagePreprocess] = useState<ImagePreprocessOptions>(DEFAULT_IMAGE_PREPROCESS);
   const [imageViewerOpen, setImageViewerOpen] = useState(false);
   const [imageSettingsOpen, setImageSettingsOpen] = useState(false);
   const [ocrReviewOpen, setOcrReviewOpen] = useState(false);
@@ -152,20 +154,17 @@ export function WorkspacePage() {
     runId: number;
     /** 与本次重试操作对应的错误提示。 */
     message: string;
-    /** Source text used by the failed request. */
-    sourceText: string;
-    /** Resolved source language used by the failed request. */
-    sourceLang: string;
-    /** Resolved target language used by the failed request. */
-    targetLang: string;
   } | null>(null);
   // 划词、截图或历史记录可用相同原文替换当前任务，旧任务的重试操作随之失效。
+  const ocrFailure = workspace.ocrFailure;
   const failedTranslation = lastFailure && workspace.isTranslationCurrent(lastFailure.runId) ? lastFailure : null;
   const [draggingFile, setDraggingFile] = useState(false);
   const imageLoadIdRef = useRef(0);
   // 文件读取可能跨越设置更改，粘贴处理前再核对一次当前选项。
   const configRef = useRef(configQuery.data);
   configRef.current = configQuery.data;
+  const [sourceSelection, setSourceSelection] = useState("");
+  const [resultSelection, setResultSelection] = useState("");
   const sourceTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   // 普通关闭时返回校对按钮，选择某行后则把键盘交给原文编辑器。
   const reviewReturnFocusRef = useRef<HTMLButtonElement | HTMLTextAreaElement | null>(null);
@@ -182,6 +181,9 @@ export function WorkspacePage() {
     Boolean(configQuery.data) && isSpeechSupported(configQuery.data?.speech);
   const hasSourceText = Boolean(workspace.textInput.trim());
   const hasTranslationText = Boolean(workspace.snapshot.result.trim());
+  const currentResult = workspaceResult(workspace.snapshot, workspace.textInput);
+  const original = favoriteSnapshot(currentResult, true);
+  const favoriteStates = useFavoriteStates(hasSourceText ? hasTranslationText ? [original, currentResult] : [original] : []);
   const sourceCharacterCount = useMemo(
     () => Array.from(workspace.textInput.replace(/\s/g, "")).length,
     [workspace.textInput],
@@ -197,7 +199,7 @@ export function WorkspacePage() {
     [workspace.snapshot.textLines],
   );
   const isOcrTextEdited = Boolean(
-    workspace.snapshot.textLines.length > 0 && workspace.snapshot.sourceText !== workspace.textInput,
+    workspace.snapshot.textLines.length > 0 && (workspace.snapshot.ocrOriginal ?? workspace.snapshot.sourceText) !== workspace.textInput,
   );
   const canSwapTranslation = Boolean(
     workspace.textInput.trim() &&
@@ -208,8 +210,13 @@ export function WorkspacePage() {
   // 配置尚未加载时允许手动操作，等确认开启自动翻译后才能发送输入内容。
   const autoTranslateEnabled = configQuery.data?.ui.auto_translate === true;
   const canAutoTranslate = autoTranslateEnabled && voicePhase === "idle"
-    && hasSourceText && !hasTranslationText && !workspace.snapshot.requiresReview;
-  const showTranslateButton = !autoTranslateEnabled || workspace.snapshot.requiresReview;
+    && hasSourceText && !hasTranslationText && workspace.translationMode !== "only";
+  const showTranslateButton = !autoTranslateEnabled || workspace.translationMode === "only"
+    || (hasSourceText && !hasTranslationText && !workspace.translating && !workspace.ocrLoading
+      && workspace.autoTranslationId === null && workspace.immediateTranslationId === null);
+  const imageProcessLabel = autoTranslateEnabled
+    ? usesCloudOcr ? labels.cloudImageTranslate : cloudFallback ? labels.fallbackImageTranslate : labels.imageOcrAndTranslate
+    : usesCloudOcr ? labels.cloudOcrOnly : cloudFallback ? labels.fallbackOcrOnly : labels.imageOcrOnly;
   const translationBusy = workspace.ocrLoading || workspace.translating;
   const translationUnavailable = !hasSourceText || translationBusy;
   const recognizedLines = workspace.ocrLoading ? 0 : workspace.snapshot.textLines.length;
@@ -293,6 +300,12 @@ export function WorkspacePage() {
     setActiveSpeechKey(null);
   }, [activeSpeechKey, speechReady]);
 
+  // 内容替换时丢弃旧选区，打开收录框后用户可以在草稿内继续修改。
+  useEffect(() => {
+    setSourceSelection("");
+    setResultSelection("");
+  }, [workspace.textInput, workspace.snapshot.result]);
+
   // 输入、译文或记录切换会废弃旧音频；离开主页面时同样清理。
   useEffect(() => {
     stopSpeech();
@@ -311,19 +324,34 @@ export function WorkspacePage() {
     return () => window.clearTimeout(timeout);
   }, [canAutoTranslate, workspace.autoTranslationId, workspace.isTranslationCurrent]);
 
-  // 上一次 IPC 可能早于或晚于防抖结束。使用当前渲染的忙闲状态并校验代次，只消费最新输入。
+  // 先显示原文，再消费当前代次的一次性请求。显式翻译独立于自动翻译设置。
+  useEffect(() => {
+    const id = workspace.immediateTranslationId;
+    if (id === null || !workspace.isTranslationCurrent(id)) return;
+    if (!hasSourceText || (workspace.translationMode === "follow" && !autoTranslateEnabled)) {
+      workspace.cancelTranslation();
+      return;
+    }
+    return scheduleImmediateTranslation(id, workspace.isTranslationCurrent, handleTranslateText);
+  }, [workspace.immediateTranslationId, autoTranslateEnabled, hasSourceText, workspace.translationMode]);
+
+  // 旧 IPC 的完成时间不影响新原文的防抖和请求。
   useEffect(() => {
     if (debouncedTranslationId === null || !workspace.isTranslationCurrent(debouncedTranslationId)) return;
-    if (!canAutoTranslate || translationBusy || translateTextMutation.isPending) return;
+    if (!canAutoTranslate || translationBusy) return;
     setDebouncedTranslationId(null);
-    const sourceText = workspace.textInput.trim();
+    void handleTranslateText();
+  }, [debouncedTranslationId, canAutoTranslate, translationBusy]);
+
+  /** 各入口按当前文字和语言翻译，仅接受仍属于这一代输入的结果。 */
+  async function handleTranslateText() {
+    const sourceText = workspace.textInput;
+    if (!sourceText.trim()) {
+      workspace.showError(labels.textInputRequired);
+      return;
+    }
     const sourceLang = resolveSourceLang(sourceText, workspace.sourceLang) ?? AUTO_SOURCE_LANG;
     const targetLang = resolveTargetLang(sourceText, workspace.targetLang);
-    void runTranslateText(sourceText, sourceLang, targetLang, "auto");
-  }, [debouncedTranslationId, canAutoTranslate, translationBusy, translateTextMutation.isPending]);
-
-  /** Applies a translation only while its input and language context are still current. */
-  async function runTranslateText(sourceText: string, sourceLang: string, targetLang: string, mode: "manual" | "auto") {
     const runId = workspace.beginTranslation();
     const requestId = crypto.randomUUID();
     translationRunIdRef.current = runId;
@@ -344,28 +372,17 @@ export function WorkspacePage() {
         workspace.setStatus(labels.textTranslated);
       },
       fail: (error) => {
-        const message = errorMessage(error);
-        setLastFailure({ runId, message, sourceText, sourceLang, targetLang });
-        if (mode === "manual") workspace.showError(message);
-        else workspace.setStatus(message);
+        const detail = errorMessage(error);
+        const message = /too long|payload too large|\b413\b/i.test(detail) ? labels.translationTooLong : detail;
+        setLastFailure({ runId, message });
+        // 译文区已经提供可重试的错误说明，重试后随任务编号一起清除。
+        workspace.setStatus(message);
       },
       finish: () => workspace.finishTranslation(runId),
     });
   }
 
-  /** Translates the currently selected source text and resolved language pair. */
-  async function handleTranslateText() {
-    const sourceText = workspace.textInput.trim();
-    if (!sourceText) {
-      workspace.showError(labels.textInputRequired);
-      return;
-    }
-    const sourceLang = resolveSourceLang(sourceText, workspace.sourceLang) ?? AUTO_SOURCE_LANG;
-    const targetLang = resolveTargetLang(sourceText, workspace.targetLang);
-    await runTranslateText(sourceText, sourceLang, targetLang, "manual");
-  }
-
-  /** Cancels the visible translation request and invalidates its eventual response. */
+  /** 取消正在执行的翻译并废弃迟到的响应。 */
   function handleCancelTranslation() {
     if (!workspace.translating) return;
     workspace.cancelTranslation();
@@ -374,20 +391,26 @@ export function WorkspacePage() {
     workspace.setStatus(labels.translationCancelled);
   }
 
-  /** Retries the last failed translation with the same resolved language pair. */
+  /** 使用当前原文和语言重试翻译，避免再次提交图片。 */
   function handleRetryTranslation() {
     if (!failedTranslation || translationUnavailable) return;
-    void runTranslateText(
-      failedTranslation.sourceText,
-      failedTranslation.sourceLang,
-      failedTranslation.targetLang,
-      "manual",
-    );
+    void handleTranslateText();
   }
 
-  /** Reads an image file, validates its MIME type, and stores a preview payload. */
+  /** 图片参数改变时同时作废未完成的解码、识别和翻译任务。 */
+  function invalidateImageTask() {
+    imageLoadIdRef.current += 1;
+    workspace.cancelTranslation();
+  }
+
+  /** 预处理变更只更新预览，等待用户重新确认选区。 */
+  function setImagePreprocess(update: React.SetStateAction<ImagePreprocessOptions>) {
+    invalidateImageTask();
+    updateImagePreprocess(update);
+  }
+
+  /** 先验证类型和大小，再替换当前图片及其选区。 */
   async function loadImageFile(file: File, processAfterLoad = false) {
-    if (imageProcessing) return;
     if (!file.type || !["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
       workspace.showError(labels.unsupportedImageType);
       return;
@@ -398,10 +421,11 @@ export function WorkspacePage() {
     }
 
     const loadId = ++imageLoadIdRef.current;
+    const inputId = workspace.cancelTranslation();
     try {
       const dataUrl = await readFileAsDataUrl(file);
       const dimensions = await readImageDimensions(dataUrl);
-      if (loadId !== imageLoadIdRef.current) return;
+      if (loadId !== imageLoadIdRef.current || !workspace.isTranslationCurrent(inputId)) return;
       const nextImageInput: ImageInput = {
         dataUrl,
         width: dimensions.width,
@@ -416,11 +440,10 @@ export function WorkspacePage() {
       workspace.setStatus(labels.imageLoaded);
       if (processAfterLoad && configRef.current?.ocr.cloud_fallback === false) {
         // 纯本机粘贴可立即识别。仅在粘贴和解码完成时均允许自动翻译才继续翻译。
-        const translate = autoTranslateEnabled && configRef.current.ui.auto_translate;
-        void handleImageProcess(translate, nextImageInput, null);
+        void handleImageProcess("follow", nextImageInput, null);
       }
     } catch (error) {
-      if (loadId !== imageLoadIdRef.current) return;
+      if (loadId !== imageLoadIdRef.current || !workspace.isTranslationCurrent(inputId)) return;
       workspace.showError(errorMessage(error));
     }
   }
@@ -449,7 +472,7 @@ export function WorkspacePage() {
     else if (event.dataTransfer.files.length) workspace.showError(labels.unsupportedImageType);
   }
 
-  /** Accepts an image pasted from the system clipboard without swallowing text paste. */
+  /** 只有确定为纯本机识别时才自动处理粘贴图片，文字仍使用原生粘贴。 */
   function handleImagePaste(event: React.ClipboardEvent<HTMLElement>) {
     const file = Array.from(event.clipboardData.files).find((candidate) => candidate.type.startsWith("image/"));
     if (!file) return;
@@ -464,9 +487,9 @@ export function WorkspacePage() {
     if (!open) setImageCropDrag(null);
   }
 
-  /** Starts a bounded crop gesture on the imported image preview. */
+  /** 在预览中重新框选，确认新区域时使旧识别失效。 */
   function handleImageCropPointerDown(event: React.PointerEvent<HTMLDivElement>) {
-    if (!imageInput || imageProcessing || imageCropDrag || event.button !== 0 || !event.isPrimary) return;
+    if (!imageInput || imageCropDrag || event.button !== 0 || !event.isPrimary) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     const { x, y } = imagePreviewPoint(event);
     setImageCropDrag({ pointerId: event.pointerId, startX: x, startY: y, endX: x, endY: y });
@@ -479,7 +502,7 @@ export function WorkspacePage() {
     setImageCropDrag({ ...imageCropDrag, endX: x, endY: y });
   }
 
-  /** Commits the preview rectangle as source-image pixels for the OCR command. */
+  /** 将预览选区换算为原图像素坐标并废弃旧任务。 */
   function handleImageCropPointerUp(event: React.PointerEvent<HTMLDivElement>) {
     if (!imageInput || imageCropDrag?.pointerId !== event.pointerId) return;
     const { x, y, width, height } = imagePreviewPoint(event);
@@ -492,6 +515,7 @@ export function WorkspacePage() {
       }
       return;
     }
+    invalidateImageTask();
     setImageCrop(region);
     workspace.setStatus(labels.imageCropReady);
   }
@@ -501,74 +525,46 @@ export function WorkspacePage() {
     if (imageCropDrag?.pointerId === event.pointerId) setImageCropDrag(null);
   }
 
-  /** Clears a previously selected image crop without removing the image input. */
+  /** 重置裁剪后保留原图，重新等待用户确认识别。 */
   function handleClearImageCrop() {
+    invalidateImageTask();
     setImageCrop(null);
     setImageCropDrag(null);
     workspace.setStatus(labels.imageCropCleared);
   }
 
-  /** Runs OCR on the selected image or sends it through the full image pipeline. */
+  /** 每张图片只提交一次识别。后续翻译统一使用工作台的可编辑原文。 */
   async function handleImageProcess(
-    translateAfterOcr: boolean,
+    mode: OcrMode,
     inputOverride?: ImageInput,
     cropOverride?: Region | null,
   ) {
     const input = inputOverride ?? imageInput;
-    if (!input || imageProcessing) return;
-    const runId = workspace.beginTranslation();
+    if (!input || (imageProcessing && !inputOverride)) return;
+    const runId = workspace.beginOcr();
     translationRunIdRef.current = runId;
-    workspace.setOcrLoading(true);
-    // OCR-only 模式仍拥有任务代次，但不显示翻译阶段的加载提示。
-    if (!translateAfterOcr) workspace.setTranslating(false);
+    const autoAtStart = autoTranslateEnabled && configRef.current?.ui.auto_translate === true;
     workspace.setStatus(labels.imageProcessing);
     const crop = cropOverride === undefined ? imageCrop : cropOverride;
     const bbox = crop ?? { x: 0, y: 0, width: input.width, height: input.height };
-    const task = {
-      /** 纯识别和识别并翻译共用工作区的任务编号。 */
-      id: runId,
-      /** 离开页面和取消操作均让旧的图片任务失效。 */
-      isCurrent: (id: number) => mountedRef.current && workspace.isTranslationCurrent(id),
-      /** 只展示仍属于当前图片的错误。 */
-      fail: (error: unknown) => workspace.showError(errorMessage(error)),
-      /** 完成时同时释放识别与翻译状态。 */
-      finish: () => workspace.finishTranslation(runId),
-    };
-    if (!translateAfterOcr) {
-      await runTranslationTask({
-        ...task,
-        run: () => ocrImageRegion(input.dataUrl, bbox, imagePreprocess),
-        apply: (result) => {
-          workspace.setOcrTextInput(result.source_text, "image", result.text_lines, true);
-          workspace.setStatus(labels.imageOcrReady);
-          setImageSettingsOpen(false);
-        },
-      });
-      return;
-    }
-    const requestId = crypto.randomUUID();
     await runTranslationTask({
-      ...task,
-      run: () => translateImageMutation.mutateAsync({
-        base64Png: input.dataUrl,
-        bbox,
-        preprocessOptions: imagePreprocess,
-        targetLang: workspace.targetLang,
-        sourceLang: resolveSourceLang("", workspace.sourceLang),
-        requestId,
-      }),
+      id: runId,
+      isCurrent: (id) => mountedRef.current && workspace.isTranslationCurrent(id),
+      run: () => ocrImageRegion(input.dataUrl, bbox, imagePreprocess),
       apply: (result) => {
-        workspace.setResultFromTranslation(result);
-        confirmTranslation(result, requestId);
-        workspace.setStatus(labels.imageTranslated);
+        const send = shouldTranslateOcr(mode, autoAtStart, configRef.current?.ui.auto_translate === true);
+        workspace.setOcrTextInput(result.source_text, "image", result.text_lines, mode, send);
+        workspace.setStatus(labels.imageOcrReady);
         setImageSettingsOpen(false);
       },
+      fail: (error) => workspace.setOcrFailure({ source: "image", mode, message: errorMessage(error) }),
+      finish: () => workspace.finishTranslation(runId),
     });
   }
 
-  /** Clears the selected image while retaining any text the user has already edited. */
+  /** 移除图片时保留已识别或校对过的原文。 */
   function handleRemoveImage() {
-    imageLoadIdRef.current += 1;
+    invalidateImageTask();
     setImageInput(null);
     setImageCrop(null);
     setImageCropDrag(null);
@@ -590,7 +586,7 @@ export function WorkspacePage() {
     reviewReturnFocusRef.current = null;
   }
 
-  /** Selects one low-confidence OCR line in the editable source textarea. */
+  /** 按原文顺序匹配低置信度行，再将焦点交给校对区。 */
   function handleLocateOcrLine(lineIndex: number) {
     const line = workspace.snapshot.textLines[lineIndex];
     if (!line || !sourceTextareaRef.current) return;
@@ -617,16 +613,18 @@ export function WorkspacePage() {
   }
 
   /** 从工作台工具栏启动原生截图选区。 */
-  async function handleStartOverlay() {
+  async function handleStartOverlay(mode: OcrMode) {
+    const launchId = workspace.cancelTranslation();
     try {
-      await startScreenshotOverlay();
       workspace.setStatus(labels.startOverlay);
+      await startScreenshotOverlay(ocrOverride(mode));
     } catch (error) {
+      if (!mountedRef.current || !workspace.isTranslationCurrent(launchId)) return;
       if (isScreenshotSelectionCancelled(error)) {
         workspace.setStatus(labels.ready);
         return;
       }
-      workspace.showError(errorMessage(error));
+      workspace.setOcrFailure({ source: "screenshot", message: errorMessage(error), mode });
     }
   }
 
@@ -894,13 +892,7 @@ export function WorkspacePage() {
       return;
     }
     try {
-      await pinMutation.mutateAsync({
-        source: workspace.snapshot.sourceKind,
-        source_text: workspace.snapshot.sourceText || workspace.textInput,
-        translated_text: workspace.snapshot.result,
-        target_lang: workspace.snapshot.targetLang || workspace.targetLang,
-        dictionary_entries: workspace.snapshot.dictionaryEntries,
-      });
+      await pinMutation.mutateAsync(currentResult);
       workspace.setPinned(true);
       workspace.setStatus(labels.resultPinned);
     } catch (error) {
@@ -930,10 +922,8 @@ export function WorkspacePage() {
           </label>
         </div>
         <div className="desk-heading-actions">
-          <ImagePickerButton labels={labels} busy={imageProcessing} onFile={loadImageFile} />
-          <Button className="capture-action" variant="primary" onClick={handleStartOverlay}>
-            <ScanLine size={17} aria-hidden="true" />{labels.screenshotAction}
-          </Button>
+          <ImagePickerButton labels={labels} onFile={loadImageFile} />
+          <OcrAction labels={labels} label={labels.screenshotAction} screenshot onRun={handleStartOverlay} />
         </div>
       </header>
       {imageInput && (
@@ -943,20 +933,38 @@ export function WorkspacePage() {
           previewFilter={`${imagePreprocess.grayscale ? "grayscale(1) " : ""}contrast(${imagePreprocess.contrast})`}
           busy={imageProcessing}
           settingsOpen={imageSettingsOpen}
-          processLabel={usesCloudOcr ? labels.cloudImageTranslate : cloudFallback ? labels.fallbackImageTranslate : labels.imageOcrAndTranslate}
+          processLabel={imageProcessLabel}
           onPreview={() => setImageViewerOpen(true)}
-          onProcess={() => void handleImageProcess(true)}
+          onProcess={handleImageProcess}
           onSettings={() => setImageSettingsOpen(true)}
         />
       )}
+      {ocrFailure && (
+        <div className="ocr-failure" role="alert">
+          <span title={ocrFailure.message}>{ocrFailure.message}</span>
+          {ocrFailure.source === "screenshot" ? (
+            <Button size="sm" variant="secondary" onClick={() => void handleStartOverlay(ocrFailure.mode)}>
+              {labels.retakeScreenshot}
+            </Button>
+          ) : imageInput && (
+            <Button size="sm" variant="secondary" onClick={() => void handleImageProcess(ocrFailure.mode)}>
+              {labels.retryOcr}
+            </Button>
+          )}
+        </div>
+      )}
       <div className="editor-spread">
-        {draggingFile && !imageProcessing && (
+        {draggingFile && (
           <div className="desk-drop-overlay" role="status"><ImagePlus size={28} aria-hidden="true" />{labels.imageDropAction}</div>
         )}
         <section className="editor-pane" aria-labelledby="source-title">
           <header className="pane-heading">
             <div className="pane-title-group">
               <h2 id="source-title">{labels.sourceText}</h2>
+              {sourceSelection && !workspace.ocrLoading && (
+                <AddWordButton label={labels.vocabularySource}
+                  draft={wordDraft(sourceSelection, selectedLanguage(sourceSelection, workspace.textInput, workspace.sourceLang), currentResult.dictionary_entries)} />
+              )}
               {hasSourceText && !workspace.ocrLoading && (
                 <span className="source-stats" title={sourceStats}>{sourceStats}</span>
               )}
@@ -980,6 +988,10 @@ export function WorkspacePage() {
               value={workspace.ocrLoading ? "" : workspace.textInput}
               onChange={(event) => handleSourceTextChange(event.target.value)}
               ref={sourceTextareaRef}
+              onSelect={(event) => {
+                setSourceSelection(selectedText(event.currentTarget));
+                setResultSelection("");
+              }}
               onKeyDown={(event) => {
                 // Shift+Enter 保留换行；输入法正在组词时由系统处理回车。
                 if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -992,9 +1004,14 @@ export function WorkspacePage() {
             {workspace.ocrLoading ? (
               // OCR happens outside the main window, so the source input needs its own busy state.
               <div className="workspace-textarea-loading" aria-live="polite">
-                <div className="workspace-loading-message">
-                  <LoaderCircle size={18} aria-hidden="true" />
-                  <span>{labels.ocrSelectedRegion}</span>
+                <div className="workspace-loading-message workspace-loading-message-with-action">
+                  <span className="workspace-loading-copy">
+                    <LoaderCircle size={18} aria-hidden="true" />
+                    <span>{imageProcessing ? labels.imageProcessing : labels.ocrSelectedRegion}</span>
+                  </span>
+                  <IconTooltipButton label={labels.cancelOcr} onClick={workspace.cancelTranslation} size="icon" variant="secondary">
+                    <X size={15} />
+                  </IconTooltipButton>
                 </div>
                 <div className="workspace-loading-bar" aria-hidden="true" />
               </div>
@@ -1016,6 +1033,7 @@ export function WorkspacePage() {
           )}
           <footer className="pane-footer">
             <div className="pane-tools">
+              {hasSourceText && !workspace.ocrLoading && <FavoriteButton item={original} selected={favoriteStates.data?.[0]} onRetryFavorite={favoriteStates.retry} />}
               {voiceInputAvailable && (
                 <IconTooltipButton
                   disabled={!voiceInputActive && (voicePhase !== "idle" || translationBusy)}
@@ -1080,7 +1098,13 @@ export function WorkspacePage() {
 
         <section className="editor-pane result-pane" aria-labelledby="translation-title">
           <header className="pane-heading">
-            <h2 id="translation-title">{labels.translationText}</h2>
+            <div className="pane-title-group">
+              <h2 id="translation-title">{labels.translationText}</h2>
+              {resultSelection && !translationBusy && (
+                <AddWordButton label={labels.vocabularyTranslation}
+                  draft={wordDraft(resultSelection, workspace.snapshot.targetLang, currentResult.dictionary_entries)} />
+              )}
+            </div>
             <LanguageCombobox
               ariaLabel={labels.targetLanguage}
               className="desk-language"
@@ -1097,6 +1121,10 @@ export function WorkspacePage() {
               aria-label={labels.translationText}
               className="desk-textarea"
               value={workspace.translating ? "" : workspace.snapshot.result}
+              onSelect={(event) => {
+                setResultSelection(selectedText(event.currentTarget));
+                setSourceSelection("");
+              }}
               readOnly
             />
             {!workspace.translating && !hasTranslationText && !failedTranslation && (
@@ -1145,11 +1173,16 @@ export function WorkspacePage() {
           <DictionaryPanel
             activeSpeechKey={activeSpeechKey}
             entries={workspace.snapshot.dictionaryEntries}
+            source={workspace.textInput}
+            sourceLang={workspace.sourceLang}
+            translation={workspace.snapshot.result}
+            targetLang={workspace.snapshot.targetLang}
             labels={labels}
-            onSpeakEntry={(entry, key) => handleSpeak(entry.headword, "en", key, undefined, entry.audio_url)}
+            onSpeakEntry={(entry, key, language) => handleSpeak(entry.headword, language || resolveSourceSpeechLang(entry.headword), key, undefined, entry.audio_url)}
           />
           <footer className="pane-footer">
             <div className="pane-tools">
+              {hasTranslationText && !translationBusy && <FavoriteButton item={currentResult} selected={favoriteStates.data?.[1]} onRetryFavorite={favoriteStates.retry} />}
               {renderSpeechButtons(workspace.snapshot.result, workspace.snapshot.targetLang || workspace.targetLang, "translation", labels.playTranslation)}
               <IconTooltipButton
                 disabled={pinMutation.isPending || !canPinResult}
@@ -1201,7 +1234,6 @@ export function WorkspacePage() {
           <DialogFooter>
             {imageCrop ? (
               <Button
-                disabled={imageProcessing}
                 type="button"
                 variant="ghost"
                 onClick={handleClearImageCrop}
@@ -1229,7 +1261,6 @@ export function WorkspacePage() {
                 <span>{labels.imageScale}</span>
                 <Select
                   value={String(imagePreprocess.scale)}
-                  disabled={imageProcessing}
                   onChange={(event) => setImagePreprocess((current) => ({
                     ...current,
                     scale: Number(event.target.value),
@@ -1246,7 +1277,6 @@ export function WorkspacePage() {
                 <span>{labels.imageRotation}</span>
                 <Select
                   value={String(imagePreprocess.rotation)}
-                  disabled={imageProcessing}
                   onChange={(event) => setImagePreprocess((current) => ({
                     ...current,
                     rotation: Number(event.target.value) as ImagePreprocessOptions["rotation"],
@@ -1266,7 +1296,6 @@ export function WorkspacePage() {
                   max="2"
                   step="0.1"
                   value={imagePreprocess.contrast}
-                  disabled={imageProcessing}
                   onChange={(event) => setImagePreprocess((current) => ({
                     ...current,
                     contrast: Number(event.target.value),
@@ -1276,7 +1305,6 @@ export function WorkspacePage() {
               <label className="workspace-image-grayscale-control">
                 <Checkbox
                   checked={imagePreprocess.grayscale}
-                  disabled={imageProcessing}
                   onCheckedChange={(checked) => setImagePreprocess((current) => ({
                     ...current,
                     grayscale: checked === true,
@@ -1287,7 +1315,6 @@ export function WorkspacePage() {
               <label className="workspace-image-grayscale-control">
                 <Checkbox
                   checked={imagePreprocess.sharpen}
-                  disabled={imageProcessing}
                   onCheckedChange={(checked) => setImagePreprocess((current) => ({
                     ...current,
                     sharpen: checked === true,
@@ -1299,7 +1326,6 @@ export function WorkspacePage() {
             {imageCrop ? (
               <Button
                 className="workspace-image-settings-clear-crop"
-                disabled={imageProcessing}
                 type="button"
                 variant="ghost"
                 onClick={handleClearImageCrop}
@@ -1312,7 +1338,6 @@ export function WorkspacePage() {
           <DialogFooter className="workspace-image-settings-actions">
             <Button
               className="workspace-image-settings-remove"
-              disabled={imageProcessing}
               type="button"
               variant="ghost"
               onClick={handleRemoveImage}
@@ -1518,36 +1543,6 @@ function clampConfidence(value: number) {
   return clampNumber(value, 0, 1);
 }
 
-/** Finds the UTF-16 selection range for one OCR line using its aggregate line offset. */
-function ocrLineSelectionRange(sourceText: string, lines: TextLine[], lineIndex: number) {
-  if (lineIndex < 0 || lineIndex >= lines.length) return null;
-  const sourceLines = sourceText.split(/\r?\n/);
-  let offset = 0;
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const sourceLine = sourceLines[index] ?? "";
-    const lineText = lines[index]?.text ?? "";
-    if (index === lineIndex) {
-      if (!lineText) return null;
-      const exactStart = sourceLine.indexOf(lineText);
-      if (exactStart >= 0) {
-        return { start: offset + exactStart, end: offset + exactStart + lineText.length };
-      }
-
-      // OCR output can differ only in whitespace after a platform normalizes line endings.
-      const normalizedSource = sourceLine.replace(/\s+/g, " ").trim();
-      const normalizedLine = lineText.replace(/\s+/g, " ").trim();
-      const normalizedStart = normalizedSource.indexOf(normalizedLine);
-      if (normalizedStart >= 0 && normalizedLine) {
-        return { start: offset, end: offset + sourceLine.length };
-      }
-      return null;
-    }
-    offset += sourceLine.length + 1;
-  }
-  return null;
-}
-
 /** Reads a browser File as a base64 data URL for the image commands. */
 function readFileAsDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -1613,4 +1608,9 @@ function nativeVoiceInputLocaleForLanguage(sourceLang: string, sourceText: strin
     default:
       return uiLanguage === "en" ? "en-US" : "zh-CN";
   }
+}
+
+/** 使用输入框的 UTF-16 索引取得选中文字，保留短语内部空白。 */
+function selectedText(input: HTMLTextAreaElement) {
+  return input.value.slice(input.selectionStart, input.selectionEnd).trim();
 }

@@ -1077,6 +1077,7 @@ fn overlay_ocr_events_serialize_their_session_context() {
         height: 40,
     };
     let started = events::OverlayOcrStatusPayload {
+        mode_override: None,
         session_id: "capture-1".into(),
         region,
         message: None,
@@ -1100,9 +1101,11 @@ fn overlay_ocr_events_serialize_their_session_context() {
         },
         region,
         translate_after_ocr: true,
+        mode_override: Some(true),
     };
     let completed_json = serde_json::to_value(&completed).expect("result JSON");
     assert_eq!(completed_json["session_id"], "capture-1");
+    assert_eq!(completed_json["mode_override"], true);
     assert_eq!(completed_json["result"]["source_text"], "recognized");
     let mut missing_session = completed_json;
     missing_session
@@ -1110,4 +1113,95 @@ fn overlay_ocr_events_serialize_their_session_context() {
         .expect("object")
         .remove("session_id");
     assert!(serde_json::from_value::<events::OverlayOcrPayload>(missing_session).is_err());
+}
+
+/// 图片和文本入口的自动语言必须优先识别日语假名及韩文字母。
+#[test]
+fn mixed_script_targets_match_the_workspace() {
+    for (text, expected) in [
+        ("日本語です", "zh_cn"),
+        ("韓國 한국어", "zh_cn"),
+        ("你好", "en"),
+        ("hello", "zh_cn"),
+    ] {
+        let request = image_translate_request(text, Lang("auto".into()), None, None);
+        assert_eq!(request.target.0, expected);
+        assert_eq!(
+            resolve_auto_target_lang(text, Lang("auto".into())),
+            request.target
+        );
+    }
+}
+
+/// OCR 原文的缩进和连续空行应完整地到达历史与固钉窗口。
+#[tokio::test]
+async fn ocr_translation_preserves_layout_and_pinned_lines() {
+    let state = AppState::new(AppConfig::default(), HistoryStore::in_memory().unwrap()).unwrap();
+    let original = "  A\n    B\n\n\nC\n";
+    let lines = vec![TextLine {
+        text: "  A".into(),
+        bbox: snaptext_core::ocr::BBox {
+            x: 1,
+            y: 2,
+            width: 45,
+            height: 12,
+        },
+        confidence: 0.8,
+    }];
+    for source in [
+        HistorySource::Image,
+        HistorySource::Screenshot,
+        HistorySource::Selection,
+        HistorySource::Text,
+    ] {
+        set_fake_translated_text(&state, "译文");
+        let result =
+            prepare_text_translation(&state, original.into(), source, None, None, lines.clone())
+                .await
+                .unwrap();
+        assert_eq!(result.source_text, original);
+        assert_eq!(PinnedResultPayload::from(&result).text_lines, lines);
+        let record = save_translation(&state, &result, None).unwrap();
+        assert_eq!(record.source_text, original);
+        assert_eq!(PinnedResultPayload::from(&record).text_lines, lines);
+    }
+}
+
+/// 重试旧请求可以补写历史，但固钉窗口始终停留在最新一次确认的译文。
+#[test]
+fn retrying_an_older_history_write_never_replaces_the_pinned_result() {
+    let state = AppState::new(
+        AppConfig::default(),
+        HistoryStore::in_memory().expect("history"),
+    )
+    .expect("state");
+    let previous = TranslationResult {
+        source: HistorySource::Screenshot,
+        source_text: "old".into(),
+        translated_text: "旧".into(),
+        target_lang: "zh_cn".into(),
+        dictionary_entries: Vec::new(),
+        text_lines: Vec::new(),
+    };
+    let current = TranslationResult {
+        source_text: "new".into(),
+        translated_text: "新".into(),
+        ..previous.clone()
+    };
+    let mut published = Vec::new();
+    let mut publish = |result: PinnedResultPayload| published.push(result.source_text);
+    confirm_workspace_result(&state, &current, Some("current"), false, &mut publish).unwrap();
+    for _ in 0..2 {
+        confirm_workspace_result(&state, &previous, Some("previous"), true, &mut publish).unwrap();
+    }
+    assert_eq!(published, ["new"]);
+    let history = state.history.lock().unwrap().recent(10).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        history
+            .iter()
+            .filter(|row| row.source_text == "old")
+            .count(),
+        1
+    );
 }

@@ -1081,6 +1081,18 @@ mod tests {
         assert_eq!(aggregate_text(&lines), "hello\nworld");
     }
 
+    /// 本地引擎返回的空行和缩进也要保留在可校对的原文里。
+    #[test]
+    fn aggregate_text_keeps_indentation_and_consecutive_blank_lines() {
+        let lines = [
+            line("  first", 0, 0),
+            line("", 0, 25),
+            line("", 0, 50),
+            line("    second  ", 0, 75),
+        ];
+        assert_eq!(aggregate_text(&lines), "  first\n\n\n    second  ");
+    }
+
     /// Verifies that minor detector y drift still keeps one visual row together.
     #[test]
     fn sort_groups_boxes_with_small_vertical_drift() {

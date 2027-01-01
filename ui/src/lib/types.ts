@@ -116,6 +116,18 @@ export type Region = {
   height: number;
 };
 
+/** 后端按实际匹配总数校正越界页码。 */
+export type Page<T> = {
+  /** 当前页的数据。 */
+  items: T[];
+  /** 全部符合筛选条件的记录数。 */
+  total: number;
+  /** 从一开始的实际页码。 */
+  page: number;
+  /** 每页最大记录数。 */
+  page_size: number;
+};
+
 export type HistoryRecord = {
   /** 随历史恢复的 OCR 行坐标与置信度。 */
   text_lines?: TextLine[];
@@ -138,6 +150,61 @@ export type DictionaryEntry = {
   source: string;
 };
 
+/** 词典收录、选词和手动编辑共用的内容。 */
+export type VocabularyDraft = {
+  /** 保留首次输入的拼写。 */
+  word: string;
+  /** 确认过的具体语言。 */
+  language: string;
+  /** 多个词典来源、词性、音标和发音。 */
+  dictionary_entries: DictionaryEntry[];
+  /** 用户填写的释义。 */
+  definition: string;
+  /** 用户笔记。 */
+  notes: string;
+};
+
+export type VocabularyEntry = VocabularyDraft & {
+  /** 持久化后的主键。 */
+  id: number;
+  /** 掌握状态与释义编辑独立更新。 */
+  mastered: boolean;
+  /** 首次添加时间。 */
+  created_at: number;
+  /** 更新时间，也是编辑时检查的版本号。 */
+  updated_at: number;
+};
+
+export type VocabularyKey = {
+  /** 词典中的原始词头。 */
+  word: string;
+  /** 无法判断语言时只查拼写。 */
+  language?: string;
+};
+
+export type VocabularyUpdate = {
+  /** 只改变学习状态。 */
+  kind: "mastery";
+  /** 期望的最终状态。 */
+  mastered: boolean;
+} | {
+  /** 完整编辑。 */
+  kind: "edit";
+  /** 用户确认的词条。 */
+  draft: VocabularyDraft;
+  /** 开始编辑时的版本。 */
+  updated_at: number;
+  /** 经确认的合并目标。 */
+  merge_with?: number;
+};
+
+export type VocabularyChange = {
+  /** 保存完成、同名待确认或原记录已更新。 */
+  status: "saved" | "conflict" | "stale";
+  /** 保存结果或导致冲突的条目。 */
+  entry: VocabularyEntry;
+};
+
 export type SelectionFailurePayload = {
   message: string;
 };
@@ -147,7 +214,12 @@ export type SelectionTextPayload = {
   app_bundle_id?: string | null;
 };
 
+/** 跟随全局设置或只为本次操作指定行为。 */
+export type OcrMode = "follow" | "only" | "translate";
+
 export type ScreenshotPayload = {
+  /** 截图入口传给选区的一次性选择。 */
+  translate_after_ocr?: boolean;
   /** 本次截图的原生会话标识；旧版本或预览数据可能没有此字段。 */
   session_id?: string;
   meta: ScreenshotMeta;
@@ -194,6 +266,8 @@ export type OverlayTranslationPayload = {
 
 /** 一次原生截图 OCR 开始或失败时的会话状态。 */
 export type OverlayOcrStatusPayload = {
+  /** 截图开始时用户指定的模式，失败时供重试使用。 */
+  mode_override?: boolean | null;
   /** 截图创建时分配的唯一会话标识。 */
   session_id: string;
   /** 选中的截图区域，使用物理像素。 */
@@ -209,11 +283,15 @@ export type OverlayOcrPayload = {
   result: OcrTextResult;
   /** Whether the overlay action should continue into translation. */
   translate_after_ocr: boolean;
+  /** null 表示按设置检查，缺少字段时兼容旧版原生事件。 */
+  mode_override?: boolean | null;
   /** 选中的截图区域，使用物理像素。 */
   region: Region;
 };
 
 export type PinnedResultPayload = {
+  /** 与当前原文一致的识别行。 */
+  text_lines?: TextLine[];
   /** Source kind serialized by the native result snapshot. */
   source: string;
   /** Source or OCR text shown in the result window. */
@@ -275,7 +353,9 @@ export type WorkspaceSnapshot = {
   dictionaryEntries: DictionaryEntry[];
   /** OCR text boxes and confidence values for the source text. */
   textLines: TextLine[];
-  /** Keeps OCR-only results from being translated before the user reviews them. */
+  /** 识别时的原文，用于校对后判断行坐标是否仍能复用。 */
+  ocrOriginal?: string;
+  /** 控制校对提示的显示，发送权限由工作区单独维护。 */
   requiresReview: boolean;
 };
 

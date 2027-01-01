@@ -132,6 +132,20 @@
 .desk-auto .peer[role="switch"][data-state="checked"] > span { translate: 13px 0; }
 .desk-heading-actions { display: flex; flex: none; align-items: center; gap: 9px; }
 .desk-heading-actions .group\/snaptext-button { height: 36px; min-height: 36px; padding-inline: 13px; gap: 7px; font-weight: 550; white-space: nowrap; }
+/* 识别主按钮与本次模式菜单形成同一个操作组。 */
+.ocr-action { display: inline-flex; align-items: stretch; }
+.ocr-action > button:first-child { border-start-end-radius: 0; border-end-end-radius: 0; }
+.ocr-action > button:last-child {
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+  padding-inline: 5px;
+  min-width: 28px;
+  width: 28px;
+  border-left: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+}
+.ocr-failure { display: flex; align-items: center; gap: 10px; color: var(--color-destructive); font-size: 13px; }
+.ocr-failure span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ocr-failure button { flex-shrink: 0; }
 .desk-heading-actions .import-action { background: transparent; color: var(--color-foreground); }
 
 /* 文件只在导入以后占用一行。拖放提示覆盖纸面，不改变两栏的位置。 */
@@ -314,18 +328,25 @@
 .result-pane .dictionary-panel-expanded { max-height: 55%; }
 .editor-body[aria-busy="true"] .desk-textarea { visibility: hidden; }
 .editor-body .workspace-textarea-loading { inset: 0; border-radius: 0; }
+.workspace-loading-message button svg { animation: none; }
 
 /* 与工作台对齐，筛选栏和设置导航固定，只有内容区滚动。 */
 .desktop-content > :is(.history-card, .settings-card) { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); padding-block: 16px 20px; gap: 16px; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+.desktop-content > .history-card { grid-template-rows: auto minmax(0, 1fr) auto; }
+.list-pages { display: flex; align-items: center; gap: 3px; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--color-muted-foreground); }
+.list-pages > span:first-child { margin-right: auto; }
+.list-page-entry { display: inline-flex; align-items: center; gap: 3px; }
+.list-pages button { min-width: 30px; width: auto; height: 30px; min-height: 30px; padding-inline: 6px; }
+.list-pages button:focus-visible { outline: 2px solid var(--color-ring); }
 .desktop-content .history-toolbar { display: flex; flex-wrap: wrap; gap: 8px; }
 .history-search { position: relative; min-width: 150px; flex: 1 1 225px; }
-.history-search > svg, .history-search .history-count { position: absolute; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--color-muted-foreground); }
+.history-search > svg { position: absolute; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--color-muted-foreground); }
 .history-search > svg { left: 11px; }
-.history-search .history-count { right: 11px; background: transparent; padding: 0; border: 0; font-size: 12px; font-weight: 500; }
-.history-search input { padding-inline: 34px 85px; }
+.history-search input { padding-inline: 34px 10px; }
 .history-search input:placeholder-shown { text-overflow: ellipsis; }
 .desktop-content .history-toolbar :is(input, select, .group\/snaptext-button) { min-height: 36px; height: 36px; font-size: 13px; }
 .desktop-content .history-toolbar select { min-width: 0; width: auto; flex: 0 1 118px; }
+.desktop-content .history-toolbar .word-language-filter { flex-basis: 152px; }
 .history-toolbar .group\/snaptext-button { white-space: nowrap; }
 .history-custom-dates { display: flex; align-items: center; gap: 10px; padding-top: 6px; font-size: 12px; color: var(--color-muted-foreground); }
 .desktop-content .history-date-field { min-width: 145px; width: auto; flex: 0 1 145px; }
@@ -349,6 +370,8 @@
 .history-column-title { display: flex; align-items: center; gap: 3px; font-size: 12px; font-weight: 550; color: var(--color-muted-foreground); }
 .history-column-title .group\/snaptext-button { width: 24px; min-width: 24px; height: 24px; min-height: 24px; }
 .history-record-column > p { -webkit-user-select: text; user-select: text; }
+.history-record-columns[data-original="true"] { grid-template-columns: minmax(0, 1fr); }
+.favorite-action[aria-pressed="true"], .history-column-title button[aria-pressed="true"] { color: var(--color-primary); }
 .history-record-columns[data-expanded="false"] p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 /* 独立标签共用一块内容区；隐藏的服务编辑器仅保留草稿，不占行。 */
 .desktop-content .settings-tab-list { display: flex; align-items: center; gap: 6px; overflow-x: auto; border: 0; border-bottom: 1px solid var(--color-border); border-radius: 0; background: none; padding: 0; }
@@ -506,4 +529,74 @@
   .settings-tab-panel :is(.settings-interface-stack, .settings-grid) > div > :nth-child(2) { justify-self: start; }
   .settings-tab-panel :is(.settings-interface-stack, .settings-grid) > label, .settings-tab-panel .settings-permission-row { grid-template-columns: minmax(0, 1fr) auto; }
   .settings-provider-page .settings-provider-config-panel { padding-inline: 0; }
+}
+
+@media (max-width: 540px) {
+  .list-pages { flex-wrap: wrap; justify-content: center; }
+  .list-pages > span:first-child { flex-basis: 100%; text-align: center; }
+  .list-pages button { min-width: 25px; padding-inline: 3px; }
+}
+
+/* 工作台、固钉窗口和生词本共享词典与收录控件。 */
+.dictionary-entry-topline .add-word-action,
+.pane-title-group .add-word-action,
+.word-title button {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  flex: none;
+}
+.add-word-action[data-added="true"],
+.word-record button[aria-pressed="true"] { color: var(--color-primary); }
+.dictionary-entry-topline .add-word-action { margin-left: auto; }
+.dictionary-entry-topline .dictionary-entry-phonetic { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.dictionary-entry-speak { flex-shrink: 0; }
+.history-record.word-record { display: grid; gap: 9px; }
+.word-record .history-record-header { align-items: flex-start; flex-wrap: wrap; gap: 6px; }
+.word-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; flex: 1 1 200px; }
+.word-title h2 { font-size: 19px; line-height: 1.4; font-weight: 650; color: var(--color-foreground); }
+.word-title span { font-size: 14px; color: var(--color-muted-foreground); }
+.word-definition, .word-notes, .word-title, .word-meanings, .word-merge-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.word-definition, .word-notes, .word-merge-preview p { margin: 0; font-size: 14px; line-height: 1.6; }
+.word-notes { border-left: 2px solid var(--color-input); padding-left: 10px; color: var(--color-muted-foreground); }
+.word-record footer { display: flex; flex-wrap: wrap; gap: 5px 16px; font-size: 12px; color: var(--color-muted-foreground); }
+.word-meanings { display: grid; gap: 5px; margin: 0; padding: 0; font-size: 14px; line-height: 1.6; list-style: none; }
+.word-pos { margin-right: 7px; color: var(--color-primary); font-size: 13px; font-weight: 600; }
+.word-meanings small { margin-left: 8px; color: var(--color-muted-foreground); }
+/* 固钉窗口高度有限，标题和操作栏留在视口内，仅滚动词条内容。 */
+.word-form { display: flex; flex-direction: column; min-height: 0; gap: 14px; }
+.word-editor-fields, .word-editor-heading { display: grid; min-width: 0; gap: 14px; }
+.word-editor-fields { overflow-y: auto; margin: -4px; padding: 4px; scroll-padding-block: 4px; grid-auto-rows: max-content; }
+.word-editor-heading { grid-template-columns: minmax(0, 1fr) minmax(120px, 36%); }
+.word-form label, .word-language { display: grid; gap: 6px; min-width: 0; font-size: 13px; font-weight: 550; }
+.word-form input, .word-form textarea, .word-language .language-combobox-trigger { min-width: 0; width: 100%; font-weight: 400; }
+.word-form textarea { min-height: 68px; resize: vertical; }
+.word-editor-senses, .word-merge-preview { max-height: 26vh; overflow-y: auto; background: var(--color-secondary); border-radius: 8px; padding: 12px; }
+.snaptext-dialog-content.vocabulary-dialog {
+  width: min(540px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.vocabulary-dialog h2 { max-height: 22vh; overflow-y: auto; }
+@media (max-height: 570px) {
+  .snaptext-dialog-content.vocabulary-dialog { padding: 16px; gap: 12px; }
+  .word-form, .word-editor-fields { gap: 10px; }
+  .word-form textarea { min-height: 56px; height: 56px; }
+}
+@media (max-width: 440px) {
+  .word-editor-heading { grid-template-columns: 1fr; }
+  .snaptext-dialog-content.vocabulary-dialog { padding: 14px; }
+}
+@media (max-height: 540px) and (min-width: 701px) {
+  .rail-link { min-height: 42px; }
+  .rail-nav { margin-top: 12px; gap: 4px; }
 }

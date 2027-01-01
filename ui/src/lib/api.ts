@@ -3,6 +3,7 @@ import type {
   AppConfig,
   ImagePreprocessOptions,
   HistoryRecord,
+  Page,
   OcrTextResult,
   OverlayTranslationPayload,
   Region,
@@ -10,12 +11,19 @@ import type {
   TranslationRequest,
   TranslationResult,
   VoiceInputResult,
+  VocabularyChange,
+  VocabularyDraft,
+  VocabularyEntry,
+  VocabularyKey,
+  VocabularyUpdate,
   PinnedResultPayload,
   TextTranslationContext,
   ImageTranslationContext,
 } from "@/lib/types";
 
 export const events = {
+  vocabularyChanged: "snaptext://vocabulary-changed",
+  favoritesChanged: "snaptext://favorites-changed",
   configChanged: "snaptext://config-changed",
   overlayScreenshot: "snaptext://overlay-screenshot",
   overlayTranslation: "snaptext://overlay-translation",
@@ -48,7 +56,6 @@ export function getHistory(limit = 50) {
   return tauriInvoke<HistoryRecord[]>("get_history", { limit });
 }
 
-/** Loads local history using the same filters shown in the history screen. */
 /** Searches local history with optional text, source, and inclusive date bounds. */
 export function searchHistory(
   query?: string,
@@ -58,6 +65,56 @@ export function searchHistory(
   limit = 50,
 ) {
   return tauriInvoke<HistoryRecord[]>("search_history", { query, source, from, to, limit });
+}
+
+/** 按本地日期、来源和原文或译文关键字读取历史。 */
+export function searchHistoryPage(page: number, query?: string, source?: string, from?: number, to?: number) {
+  return tauriInvoke<Page<HistoryRecord>>("search_history_page", { page, query, source, from, to });
+}
+
+/** 由平台写入下载目录并返回实际路径。 */
+export function exportHistory(content: string, format: "markdown" | "json") {
+  return tauriInvoke<string>("export_history", { content, format });
+}
+
+/** 读取收藏当前页，纯原文和译文分别筛选。 */
+export function searchFavorites(page: number, query: string, source: string, kind: string) {
+  return tauriInvoke<Page<HistoryRecord>>("search_favorites", { page, query, source: source || undefined, kind: kind || undefined });
+}
+
+/** 收藏和取消均指定最终状态，重试时不会反转。 */
+export function setFavorite(snapshot: PinnedResultPayload, favorite: boolean) {
+  return tauriInvoke<void>("set_favorite", { snapshot, favorite });
+}
+
+/** 按请求顺序返回状态，查询不传图片行或词典内容。 */
+export function getFavoriteStates(keys: Array<Pick<PinnedResultPayload, "source_text" | "translated_text" | "target_lang">>) {
+  return tauriInvoke<boolean[]>("get_favorite_states", { keys });
+}
+
+/** 读取一页符合语言和掌握状态的生词。 */
+export function searchVocabulary(page: number, query: string, language: string, mastered?: boolean) {
+  return tauriInvoke<Page<VocabularyEntry>>("search_vocabulary", { page, query, language: language || undefined, mastered });
+}
+
+/** 由存储层决定新增还是补充已有词条。 */
+export function addVocabulary(draft: VocabularyDraft) {
+  return tauriInvoke<VocabularyEntry>("add_vocabulary", { draft });
+}
+
+/** 同名编辑先返回冲突记录，由用户明确选择是否合并。 */
+export function updateVocabulary(id: number, update: VocabularyUpdate) {
+  return tauriInvoke<VocabularyChange>("update_vocabulary", { id, update });
+}
+
+/** 删除单个生词。 */
+export function deleteVocabulary(id: number) {
+  return tauriInvoke<void>("delete_vocabulary", { id });
+}
+
+/** 批量读取词典的收录标记。 */
+export function getVocabularyStates(keys: VocabularyKey[]) {
+  return tauriInvoke<boolean[]>("get_vocabulary_states", { keys });
 }
 
 /** Removes one local history record by id. */
@@ -83,8 +140,9 @@ export function screenshotFull() {
   return tauriInvoke<ScreenshotPayload>("screenshot_full");
 }
 
-export function startScreenshotOverlay() {
-  return tauriInvoke<ScreenshotPayload>("start_screenshot_overlay");
+/** 单次识别模式随截图会话传递，快捷键默认跟随设置。 */
+export function startScreenshotOverlay(translateAfterOcr?: boolean) {
+  return tauriInvoke<ScreenshotPayload>("start_screenshot_overlay", { translateAfterOcr });
 }
 
 export function getOverlayScreenshot() {
@@ -162,8 +220,8 @@ export function translateText(sourceText: string, targetLang?: string, sourceLan
 }
 
 /** 确认工作区结果并保存历史，省略编号时只同步固钉窗口。 */
-export function publishResultSnapshot(snapshot: PinnedResultPayload | TranslationResult, requestId?: string) {
-  return tauriInvoke<void>("publish_result_snapshot", { snapshot, requestId });
+export function publishResultSnapshot(snapshot: PinnedResultPayload | TranslationResult, requestId?: string, saveOnly = false) {
+  return tauriInvoke<void>("publish_result_snapshot", { snapshot, requestId, saveOnly });
 }
 
 export function retranslateResultText(request: TranslationRequest) {

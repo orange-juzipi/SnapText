@@ -27,6 +27,8 @@ type LanguageComboboxProps = {
   resolvedLanguage?: string;
   /** 已识别的源语言文案，目标语言由翻译方向决定，不标为识别结果。 */
   resolvedLabelFormat?: string;
+  /** 具体语言尚待用户确认时显示的占位提示。 */
+  placeholder?: string;
   /** Optional trigger styling. */
   className?: string;
   /** Accessible name for the language selector. */
@@ -43,6 +45,7 @@ export function LanguageCombobox({
   includeAuto = false,
   resolvedLanguage,
   resolvedLabelFormat,
+  placeholder,
   className,
   ariaLabel,
   onChange,
@@ -55,7 +58,7 @@ export function LanguageCombobox({
   const displayedCode = (isAuto && resolvedLanguage) || normalizedValue;
   const selectedLabel = displayedCode === AUTO_SOURCE_LANG && isAuto
     ? labels.autoDetectLanguage
-    : languageDisplayName(displayedCode, uiLanguage) || labels.noTarget;
+    : languageDisplayName(displayedCode, uiLanguage) || placeholder || labels.noTarget;
   const hasResolvedLanguage = isAuto && displayedCode !== AUTO_SOURCE_LANG;
   const triggerLabel = hasResolvedLanguage && resolvedLabelFormat
     ? resolvedLabelFormat.replace("{language}", selectedLabel)

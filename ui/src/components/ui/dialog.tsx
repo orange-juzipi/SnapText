@@ -21,7 +21,11 @@ function DialogOverlay({ className, ...props }: React.ComponentProps<typeof Dial
   );
 }
 
-function DialogContent({ className, children, ...props }: React.ComponentProps<typeof DialogPrimitive.Content>) {
+/** 共享对话框支持调用方传入本地化关闭按钮名称。 */
+function DialogContent({ className, children, closeLabel = "关闭", ...props }: React.ComponentProps<typeof DialogPrimitive.Content> & {
+  /** 关闭按钮的无障碍名称。 */
+  closeLabel?: string;
+}) {
   return (
     <DialogPortal>
       <DialogOverlay />
@@ -34,7 +38,7 @@ function DialogContent({ className, children, ...props }: React.ComponentProps<t
       >
         {children}
         <DialogPrimitive.Close asChild>
-          <Button aria-label="关闭" className="absolute right-3 top-3" size="icon" variant="ghost">
+          <Button aria-label={closeLabel} className="absolute right-3 top-3" size="icon" variant="ghost">
             <X size={16} />
           </Button>
         </DialogPrimitive.Close>

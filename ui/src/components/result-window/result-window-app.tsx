@@ -9,7 +9,10 @@ import { resolveSourceSpeechLang } from "@/lib/language";
 import { useConfigQuery } from "@/lib/queries";
 import { isSpeechSupported, speakText, stopSpeech } from "@/lib/speech";
 import { copyText, tauriListen } from "@/lib/tauri";
-import type { DictionaryEntry, HistoryRecord, PinnedResultPayload, TranslationResult } from "@/lib/types";
+import { VocabularyEditorProvider } from "@/components/vocabulary-editor";
+import { FavoriteButton } from "@/components/library-actions";
+import { useFavoriteStates } from "@/lib/library";
+import type { HistoryRecord, PinnedResultPayload, TranslationResult } from "@/lib/types";
 import { DictionaryPanel } from "@/components/dictionary-panel";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -24,11 +27,13 @@ const RESULT_WINDOW_MAX_HEIGHT = 1800;
 
 /** 独立结果窗口与主窗口共享朗读配置和全局播放权。 */
 export function ResultWindowApp() {
-  const [sourceKind, setSourceKind] = useState("");
-  const [sourceText, setSourceText] = useState("");
-  const [result, setResult] = useState("");
-  const [targetLang, setTargetLang] = useState("");
-  const [dictionaryEntries, setDictionaryEntries] = useState<DictionaryEntry[]>([]);
+  const [snapshot, setSnapshot] = useState<PinnedResultPayload | null>(null);
+  const sourceKind = snapshot?.source ?? "";
+  const sourceText = snapshot?.source_text ?? "";
+  const result = snapshot?.translated_text ?? "";
+  const targetLang = snapshot?.target_lang ?? "";
+  const dictionaryEntries = snapshot?.dictionary_entries;
+  const favorite = useFavoriteStates(snapshot && sourceText.trim() ? [snapshot] : []);
   const { data: config, error: configError } = useConfigQuery();
   const [speechPreparing, setSpeechPreparing] = useState(false);
   const [activeSpeechKey, setActiveSpeechKey] = useState<string | null>(null);
@@ -154,11 +159,7 @@ export function ResultWindowApp() {
     setActiveSpeechKey(null);
     setStatus("");
     readerRef.current?.scrollTo({ top: 0 });
-    setSourceKind(snapshot.source);
-    setSourceText(snapshot.source_text);
-    setResult(snapshot.translated_text);
-    setTargetLang(snapshot.target_lang);
-    setDictionaryEntries(snapshot.dictionary_entries ?? []);
+    setSnapshot(snapshot);
   }
 
   /** 仅识别文字时复制原文，其余情况复制完整译文。 */
@@ -296,6 +297,7 @@ export function ResultWindowApp() {
     <main className="result-reader" aria-label={labels.pinnedResult}>
       <header className="reader-toolbar">
         <h1>{sourceLabel(sourceKind, labels)}{targetLang && hasTranslation && ` · ${targetLangLabel(targetLang, labels, config?.ui.language)}`}</h1>
+        {snapshot && sourceText.trim() && <FavoriteButton item={snapshot} selected={favorite.data?.[0]} onRetryFavorite={favorite.retry} onError={setStatus} />}
         <IconTooltipButton
           label={hasTranslation ? labels.copyTranslation : labels.copySource}
           disabled={!hasTranslation && !sourceText.trim()}
@@ -337,13 +339,18 @@ export function ResultWindowApp() {
             <p id="reader-original" dir="auto" hidden={hasTranslation && !sourceExpanded}>{sourceText}</p>
           </section>
         )}
-        <DictionaryPanel
-          compact
-          activeSpeechKey={activeSpeechKey}
-          entries={dictionaryEntries}
-          labels={labels}
-          onSpeakEntry={(entry, key) => handleSpeak(entry.headword, "en", key, undefined, entry.audio_url)}
-        />
+        <VocabularyEditorProvider>
+          <DictionaryPanel
+            compact
+            activeSpeechKey={activeSpeechKey}
+            entries={dictionaryEntries}
+            source={sourceText}
+            translation={result}
+            targetLang={targetLang}
+            labels={labels}
+            onSpeakEntry={(entry, key, language) => handleSpeak(entry.headword, language || resolveSourceSpeechLang(entry.headword), key, undefined, entry.audio_url)}
+          />
+        </VocabularyEditorProvider>
       </div>
     </main>
   );
